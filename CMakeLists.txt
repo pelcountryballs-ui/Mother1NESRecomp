@@ -15,24 +15,26 @@ if(NESRECOMP_BACKEND STREQUAL "cycle")
     if(NOT NESRECOMP_ROM)
         message(FATAL_ERROR "Set -DNESRECOMP_ROM=/path/to/EarthBound.nes when configuring the cycle backend")
     endif()
-    # Apply tiny MSVC weak-symbol + --flag=value CLI patch to the nesrecomp submodule if needed.
-    set(_nesrecomp_patch "${CMAKE_SOURCE_DIR}/patches/nesrecomp-msvc-cli.patch")
-    if(EXISTS "${_nesrecomp_patch}")
-        find_package(Git QUIET)
-        if(GIT_FOUND)
-            execute_process(
-                COMMAND "${GIT_EXECUTABLE}" -C "${NESRECOMP_ROOT}" apply --check "${_nesrecomp_patch}"
-                RESULT_VARIABLE _patch_can_apply
-                OUTPUT_QUIET ERROR_QUIET
-            )
-            if(_patch_can_apply EQUAL 0)
-                message(STATUS "Applying nesrecomp MSVC/CLI compatibility patch...")
+    # Apply local compatibility & QoL patches to the nesrecomp submodule if needed.
+    find_package(Git QUIET)
+    if(GIT_FOUND)
+        foreach(_patch_name IN ITEMS "nesrecomp-msvc-cli.patch" "nesrecomp-ff-controls.patch")
+            set(_nesrecomp_patch "${CMAKE_SOURCE_DIR}/patches/${_patch_name}")
+            if(EXISTS "${_nesrecomp_patch}")
                 execute_process(
-                    COMMAND "${GIT_EXECUTABLE}" -C "${NESRECOMP_ROOT}" apply "${_nesrecomp_patch}"
-                    RESULT_VARIABLE _patch_applied
+                    COMMAND "${GIT_EXECUTABLE}" -C "${NESRECOMP_ROOT}" apply --check "${_nesrecomp_patch}"
+                    RESULT_VARIABLE _patch_can_apply
+                    OUTPUT_QUIET ERROR_QUIET
                 )
+                if(_patch_can_apply EQUAL 0)
+                    message(STATUS "Applying nesrecomp patch: ${_patch_name}...")
+                    execute_process(
+                        COMMAND "${GIT_EXECUTABLE}" -C "${NESRECOMP_ROOT}" apply "${_nesrecomp_patch}"
+                        RESULT_VARIABLE _patch_applied
+                    )
+                endif()
             endif()
-        endif()
+        endforeach()
     endif()
     # Accept PT-BR translation and original Japanese Mother ROM in the pre-boot launcher too.
     set(NESRECOMP_CYC_EXTRA_ROM_SHA256

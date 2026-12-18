@@ -79,6 +79,27 @@
 #define M1_SMOOTH_60    1
 #define M1_SMOOTH_120   2
 
+#define M1_BAL_ORIGINAL 0
+#define M1_BAL_BALANCED 1
+#define M1_BAL_EASY     2
+#define M1_BAL_COUNT    3
+
+#define M1_ENC_ORIGINAL 0
+#define M1_ENC_REDUCED  1
+#define M1_ENC_LOW      2
+#define M1_ENC_NONE     3
+#define M1_ENC_COUNT    4
+
+/* Verified Mother 1 USA / PT-BR PRG offsets (identical stat & frequency layouts). */
+#define M1_PRG_ENEMY_TABLE_OFF   0x2C000u
+#define M1_ENEMY_COUNT           122
+#define M1_ENEMY_STRIDE          32u
+#define M1_PRG_ENC_FREQ_OFF      0x2958Bu
+#define M1_ENC_FREQ_COUNT        8u
+#define M1_PRG_PSI_TABLE_OFF     0x01E00u
+#define M1_PSI_COUNT             64
+#define M1_PSI_STRIDE            8u
+
 #define M1_MAX_SPR_TILES 256
 
 typedef struct {
@@ -99,8 +120,16 @@ typedef struct {
     int  aspect_mode;         /* NES_VIDEO_STOCK .. NES_VIDEO_FIT */
     int  smooth_mode;         /* M1_SMOOTH_STOCK / 60 / 120 */
     int  active_lang;         /* M1_LANG_EN .. M1_LANG_CUSTOM2 */
+    int  balance_mode;        /* M1_BAL_ORIGINAL / BALANCED / EASY */
+    int  encounter_mode;      /* M1_ENC_ORIGINAL / REDUCED / LOW / NONE */
     bool remove_flicker;      /* Anti-flicker unlimited sprites */
     char lang_paths[M1_LANG_COUNT][512];
+
+    /* Unmodified PRG snapshots of balance tables for instant live toggle */
+    bool    balance_orig_valid;
+    uint8_t orig_enemies[M1_ENEMY_COUNT * M1_ENEMY_STRIDE];
+    uint8_t orig_enc_freq[M1_ENC_FREQ_COUNT];
+    uint8_t orig_psi_cost[M1_PSI_COUNT];
 
     /* Runtime base USA image snapshot (for instant EN <-> PT-BR live hot-swap) */
     uint8_t *base_prg;
@@ -301,6 +330,114 @@ static bool m1_prg_fixed_banks_compatible(const uint8_t *prg, uint32_t prg_len) 
 }
 
 /* ========================================================================= */
+/* Live Rebalance System (Enemy Stats, EXP/Money, PSI PP, Encounter Rate)    */
+/* ========================================================================= */
+
+static const uint8_t k_m1_vanilla_enc_freq[M1_ENC_FREQ_COUNT] = {
+    32, 21, 16, 13, 10, 8, 6, 5
+};
+
+static bool m1_is_scripted_enemy(int idx) {
+    /* 0 = UNKENEMY0, 3 = R7038 (scripted loss), 19 = Giegue (sing battle), 120 = R7038XX (EVE battle) */
+    return idx == 0 || idx == 3 || idx == 19 || idx == 120;
+}
+
+static uint16_t m1_scale_u16(uint16_t val, int num, int den, uint16_t min_val, uint16_t max_val) {
+    if (val == 0) return 0;
+    uint32_t out = ((uint32_t)val * (uint32_t)num + (uint32_t)(den / 2)) / (uint32_t)den;
+    if (out < min_val) out = min_val;
+    if (out > max_val) out = max_val;
+    return (uint16_t)out;
+}
+
+static void capture_balance_originals(void) {
+    s_m1.balance_orig_valid = false;
+    if (!hw_cart.prg || hw_cart.prg_len != 262144u) return;
+    if (!m1_prg_fixed_banks_compatible(hw_cart.prg, hw_cart.prg_len)) return;
+    if (memcmp(hw_cart.prg + M1_PRG_ENC_FREQ_OFF, k_m1_vanilla_enc_freq, M1_ENC_FREQ_COUNT) != 0)
+        return;
+
+    memcpy(s_m1.orig_enemies, hw_cart.prg + M1_PRG_ENEMY_TABLE_OFF, sizeof(s_m1.orig_enemies));
+    memcpy(s_m1.orig_enc_freq, hw_cart.prg + M1_PRG_ENC_FREQ_OFF, M1_ENC_FREQ_COUNT);
+    for (int i = 0; i < M1_PSI_COUNT; ++i) {
+        s_m1.orig_psi_cost[i] = hw_cart.prg[M1_PRG_PSI_TABLE_OFF + (size_t)i * M1_PSI_STRIDE + 7u];
+    }
+    s_m1.balance_orig_valid = true;
+}
+
+static void apply_balance_patch(void) {
+    if (!s_m1.balance_orig_valid || !hw_cart.prg || hw_cart.prg_len != 262144u) return;
+
+    /* 1. Enemy stats, EXP, Money (preserve upper bitfield bits & translated name pointers) */
+    int hp_num = 100, off_num = 100, def_num = 100, exp_num = 100, money_num = 100, psi_num = 100;
+    if (s_m1.balance_mode == M1_BAL_BALANCED) {
+        hp_num = 80; off_num = 85; def_num = 85; exp_num = 200; money_num = 175; psi_num = 75;
+    } else if (s_m1.balance_mode == M1_BAL_EASY) {
+        hp_num = 65; off_num = 75; def_num = 75; exp_num = 300; money_num = 250; psi_num = 60;
+    }
+
+    for (int i = 0; i < M1_ENEMY_COUNT; ++i) {
+        size_t off = (size_t)i * M1_ENEMY_STRIDE;
+        uint8_t *dst = hw_cart.prg + M1_PRG_ENEMY_TABLE_OFF + off;
+        const uint8_t *src = s_m1.orig_enemies + off;
+
+        /* Copy only stat bytes (skip name pointer at +0x18..+0x19). */
+        memcpy(dst, src, 0x18u);
+        memcpy(dst + 0x1Au, src + 0x1Au, 6u);
+
+        if (s_m1.balance_mode == M1_BAL_ORIGINAL || m1_is_scripted_enemy(i)) continue;
+
+        uint16_t w_hp  = (uint16_t)src[3] | ((uint16_t)src[4] << 8);
+        uint16_t w_off = (uint16_t)src[7] | ((uint16_t)src[8] << 8);
+        uint16_t w_def = (uint16_t)src[9] | ((uint16_t)src[10] << 8);
+        uint16_t exp   = (uint16_t)src[0x1A] | ((uint16_t)src[0x1B] << 8);
+        uint16_t money = (uint16_t)src[0x1C] | ((uint16_t)src[0x1D] << 8);
+
+        uint16_t hp_val  = m1_scale_u16(w_hp  & 0x03FFu, hp_num,  100, 1, 1023);
+        uint16_t off_val = m1_scale_u16(w_off & 0x03FFu, off_num, 100, 1, 1023);
+        uint16_t def_val = m1_scale_u16(w_def & 0x03FFu, def_num, 100, 1, 1023);
+        uint16_t new_exp = m1_scale_u16(exp, exp_num, 100, 1, 65000);
+        uint16_t new_mon = m1_scale_u16(money, money_num, 100, 1, 65000);
+
+        w_hp  = (uint16_t)((w_hp  & 0xFC00u) | hp_val);
+        w_off = (uint16_t)((w_off & 0xFC00u) | off_val);
+        w_def = (uint16_t)((w_def & 0xFC00u) | def_val);
+
+        dst[3]    = (uint8_t)(w_hp & 0xFFu);    dst[4]    = (uint8_t)(w_hp >> 8);
+        dst[7]    = (uint8_t)(w_off & 0xFFu);   dst[8]    = (uint8_t)(w_off >> 8);
+        dst[9]    = (uint8_t)(w_def & 0xFFu);   dst[10]   = (uint8_t)(w_def >> 8);
+        dst[0x1A] = (uint8_t)(new_exp & 0xFFu); dst[0x1B] = (uint8_t)(new_exp >> 8);
+        dst[0x1C] = (uint8_t)(new_mon & 0xFFu); dst[0x1D] = (uint8_t)(new_mon >> 8);
+    }
+
+    /* 2. PSI PP costs (byte +7 of each entry; never touch translated name pointer at +0..+1) */
+    for (int i = 0; i < M1_PSI_COUNT; ++i) {
+        uint8_t orig = s_m1.orig_psi_cost[i];
+        uint8_t cost = orig;
+        if (orig > 0 && s_m1.balance_mode != M1_BAL_ORIGINAL) {
+            cost = (uint8_t)m1_scale_u16(orig, psi_num, 100, 1, 255);
+        }
+        hw_cart.prg[M1_PRG_PSI_TABLE_OFF + (size_t)i * M1_PSI_STRIDE + 7u] = cost;
+    }
+
+    /* 3. Random encounter rate table (8 bytes checked against RNG_BYTE each walking step) */
+    int enc_num = 100;
+    if (s_m1.encounter_mode == M1_ENC_REDUCED) enc_num = 60;
+    else if (s_m1.encounter_mode == M1_ENC_LOW) enc_num = 35;
+    else if (s_m1.encounter_mode == M1_ENC_NONE) enc_num = 0;
+
+    for (size_t i = 0; i < M1_ENC_FREQ_COUNT; ++i) {
+        uint8_t orig = s_m1.orig_enc_freq[i];
+        uint8_t freq = (enc_num == 0) ? 0u : (uint8_t)m1_scale_u16(orig, enc_num, 100, 1, 255);
+        hw_cart.prg[M1_PRG_ENC_FREQ_OFF + i] = freq;
+    }
+
+#if NESRECOMP_NATIVE_PRG_GUARDS
+    hw_prg_guard_load();
+#endif
+}
+
+/* ========================================================================= */
 /* Multi-ROM Language Manager                                                */
 /* ========================================================================= */
 
@@ -386,6 +523,8 @@ static bool apply_language_rom_file(int slot, const char *path, bool allow_hotsw
         hw_cart.prg_len == s_m1.base_prg_len && hw_cart.chr_len == s_m1.base_chr_len) {
         memcpy(hw_cart.prg, s_m1.base_prg, s_m1.base_prg_len);
         memcpy(hw_cart.chr, s_m1.base_chr, s_m1.base_chr_len);
+        capture_balance_originals();
+        apply_balance_patch();
 #if NESRECOMP_NATIVE_PRG_GUARDS
         hw_prg_guard_load();
 #endif
@@ -423,6 +562,8 @@ static bool apply_language_rom_file(int slot, const char *path, bool allow_hotsw
         prg_is_native_code_compatible(new_prg, new_prg_len)) {
         memcpy(hw_cart.prg, new_prg, new_prg_len);
         memcpy(hw_cart.chr, new_chr, new_chr_len);
+        capture_balance_originals();
+        apply_balance_patch();
 #if NESRECOMP_NATIVE_PRG_GUARDS
         hw_prg_guard_load();
 #endif
@@ -459,6 +600,8 @@ static bool apply_language_rom_file(int slot, const char *path, bool allow_hotsw
     load_sram_for_path(path);
     cyc_power_on(0);
     cyc_run_power_on();
+    capture_balance_originals();
+    apply_balance_patch();
     apply_smooth_policy();
 
     s_m1.loaded_lang = slot;
@@ -1154,7 +1297,32 @@ static const char *const k_smooth_choices[] = {
     "Ultra Smooth 120fps (Interpolated)",
 };
 
+static const char *const k_balance_choices[] = {
+    "Original (Classic NES)",
+    "Balanced (-20% HP, 2x EXP, -25% PP)",
+    "Easy / Story (-35% HP, 3x EXP, -40% PP)",
+};
+
+static const char *const k_encounter_choices[] = {
+    "Original (100%)",
+    "Reduced (-40%)",
+    "Low (-65%)",
+    "None (0%)",
+};
+
 static const RecompRuntimeUiItem k_menu_items[] = {
+    {
+        "mother1.balance", "Gameplay", "Difficulty / Balance",
+        "Adjust enemy HP/ATK/DEF, EXP, Money, and PSI PP cost live (no reset).",
+        RECOMP_RUNTIME_UI_CHOICE, 0, M1_BAL_COUNT - 1, 1,
+        k_balance_choices, M1_BAL_COUNT, NULL
+    },
+    {
+        "mother1.encounters", "Gameplay", "Encounter Rate",
+        "Scale random battle frequency globally (changes on the very next step).",
+        RECOMP_RUNTIME_UI_CHOICE, 0, M1_ENC_COUNT - 1, 1,
+        k_encounter_choices, M1_ENC_COUNT, NULL
+    },
     {
         "mother1.aspect", "Display", "Widescreen Aspect",
         "Expand the Mother 1 overworld horizontally without stretching.",
@@ -1230,7 +1398,9 @@ static bool m1_set_view_mode(void *ctx, int mode) {
 static int m1_menu_get(void *ctx, const RecompRuntimeUiItem *it, int *out) {
     (void)ctx;
     if (!it || !it->key || !out) return 0;
-    if (!strcmp(it->key, "mother1.aspect"))    { *out = s_m1.aspect_mode; return 1; }
+    if (!strcmp(it->key, "mother1.balance"))    { *out = s_m1.balance_mode; return 1; }
+    if (!strcmp(it->key, "mother1.encounters")) { *out = s_m1.encounter_mode; return 1; }
+    if (!strcmp(it->key, "mother1.aspect"))     { *out = s_m1.aspect_mode; return 1; }
     if (!strcmp(it->key, "mother1.smooth"))    { *out = s_m1.smooth_mode; return 1; }
     if (!strcmp(it->key, "mother1.noflicker")) { *out = s_m1.remove_flicker ? 1 : 0; return 1; }
     if (!strcmp(it->key, "mother1.language"))  { *out = s_m1.active_lang; return 1; }
@@ -1240,6 +1410,18 @@ static int m1_menu_get(void *ctx, const RecompRuntimeUiItem *it, int *out) {
 static int m1_menu_set(void *ctx, const RecompRuntimeUiItem *it, int val) {
     (void)ctx;
     if (!it || !it->key) return 0;
+    if (!strcmp(it->key, "mother1.balance")) {
+        if (val < 0 || val >= M1_BAL_COUNT) return 0;
+        s_m1.balance_mode = val;
+        apply_balance_patch();
+        return 1;
+    }
+    if (!strcmp(it->key, "mother1.encounters")) {
+        if (val < 0 || val >= M1_ENC_COUNT) return 0;
+        s_m1.encounter_mode = val;
+        apply_balance_patch();
+        return 1;
+    }
     if (!strcmp(it->key, "mother1.aspect")) {
         if (val < 0 || val >= NES_VIDEO_MODE_COUNT) return 0;
         s_m1.aspect_mode = val;
@@ -1302,7 +1484,9 @@ static int m1_menu_action(void *ctx, const RecompRuntimeUiItem *it) {
 
 static int m1_menu_enabled(void *ctx, const RecompRuntimeUiItem *it) {
     (void)ctx;
-    (void)it;
+    if (it && it->key && (!strcmp(it->key, "mother1.balance") || !strcmp(it->key, "mother1.encounters"))) {
+        return s_m1.balance_orig_valid ? 1 : 0;
+    }
     return 1;
 }
 
@@ -1338,6 +1522,15 @@ static void m1_load_setting(void *ctx, const char *key, const char *val) {
         else s_m1.smooth_mode = M1_SMOOTH_60;
     } else if (!M1_STRCASECMP(key, "RemoveSpriteFlicker")) {
         s_m1.remove_flicker = (atoi(val) != 0 || !M1_STRCASECMP(val, "true"));
+    } else if (!M1_STRCASECMP(key, "BalanceMode")) {
+        if (!M1_STRCASECMP(val, "balanced") || !strcmp(val, "1")) s_m1.balance_mode = M1_BAL_BALANCED;
+        else if (!M1_STRCASECMP(val, "easy") || !strcmp(val, "2")) s_m1.balance_mode = M1_BAL_EASY;
+        else s_m1.balance_mode = M1_BAL_ORIGINAL;
+    } else if (!M1_STRCASECMP(key, "EncounterMode")) {
+        if (!M1_STRCASECMP(val, "reduced") || !strcmp(val, "1")) s_m1.encounter_mode = M1_ENC_REDUCED;
+        else if (!M1_STRCASECMP(val, "low") || !strcmp(val, "2")) s_m1.encounter_mode = M1_ENC_LOW;
+        else if (!M1_STRCASECMP(val, "none") || !strcmp(val, "3")) s_m1.encounter_mode = M1_ENC_NONE;
+        else s_m1.encounter_mode = M1_ENC_ORIGINAL;
     } else if (!M1_STRCASECMP(key, "ActiveLanguage")) {
         int lv = atoi(val);
         if (lv >= 0 && lv < M1_LANG_COUNT) {
@@ -1360,6 +1553,8 @@ static void m1_save_settings(void *ctx, FILE *f) {
     fprintf(f, "WidescreenMode = %s\n", nes_video_geometry_name(s_m1.aspect_mode));
     fprintf(f, "SmoothMode = %d\n", s_m1.smooth_mode);
     fprintf(f, "RemoveSpriteFlicker = %d\n", s_m1.remove_flicker ? 1 : 0);
+    fprintf(f, "BalanceMode = %d\n", s_m1.balance_mode);
+    fprintf(f, "EncounterMode = %d\n", s_m1.encounter_mode);
     fprintf(f, "ActiveLanguage = %d\n", s_m1.active_lang);
     for (int i = 0; i < M1_LANG_COUNT; ++i) {
         if (s_m1.lang_paths[i][0]) {
@@ -1375,6 +1570,8 @@ static const CycHostOption k_options[] = {
     { "--lang-rom",   true,  "Load and activate a specific language/translation .nes ROM" },
     { "--ptbr-rom",   true,  "Register (and activate) a Portuguese (PT-BR) .nes ROM" },
     { "--jp-rom",     true,  "Register a Japanese Mother (Japan) .nes ROM" },
+    { "--balance",    true,  "Difficulty rebalance: original | balanced | easy (default: original)" },
+    { "--encounters", true,  "Encounter rate: original | reduced | low | none (default: original)" },
 };
 
 static bool m1_handle_option(void *ctx, const char *name, const char *val) {
@@ -1422,6 +1619,23 @@ static bool m1_handle_option(void *ctx, const char *name, const char *val) {
         snprintf(s_m1.lang_paths[M1_LANG_JP], sizeof(s_m1.lang_paths[M1_LANG_JP]), "%s", val);
         return true;
     }
+    if (!strcmp(name, "--balance") && val) {
+        if (!M1_STRCASECMP(val, "original") || !strcmp(val, "0")) s_m1.balance_mode = M1_BAL_ORIGINAL;
+        else if (!M1_STRCASECMP(val, "balanced") || !strcmp(val, "1")) s_m1.balance_mode = M1_BAL_BALANCED;
+        else if (!M1_STRCASECMP(val, "easy") || !strcmp(val, "2")) s_m1.balance_mode = M1_BAL_EASY;
+        else return false;
+        apply_balance_patch();
+        return true;
+    }
+    if (!strcmp(name, "--encounters") && val) {
+        if (!M1_STRCASECMP(val, "original") || !strcmp(val, "0")) s_m1.encounter_mode = M1_ENC_ORIGINAL;
+        else if (!M1_STRCASECMP(val, "reduced") || !strcmp(val, "1")) s_m1.encounter_mode = M1_ENC_REDUCED;
+        else if (!M1_STRCASECMP(val, "low") || !strcmp(val, "2")) s_m1.encounter_mode = M1_ENC_LOW;
+        else if (!M1_STRCASECMP(val, "none") || !strcmp(val, "3")) s_m1.encounter_mode = M1_ENC_NONE;
+        else return false;
+        apply_balance_patch();
+        return true;
+    }
     return false;
 }
 
@@ -1437,6 +1651,8 @@ static void m1_power_on(void *ctx) {
 
     auto_discover_language_roms();
     capture_base_image_if_compiled();
+    capture_balance_originals();
+    apply_balance_patch();
 
     /* If the user booted directly with a US-compatible translation ROM (e.g. PT-BR),
      * cyc_host disabled native mode because the whole-PRG hash differed. Re-enable native
