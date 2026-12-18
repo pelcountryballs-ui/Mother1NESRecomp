@@ -56,6 +56,9 @@ if(NESRECOMP_BACKEND STREQUAL "cycle")
         HOST_EXTRAS
             "${CMAKE_SOURCE_DIR}/mother1_extras.c"
     )
+    target_compile_definitions(Mother1NESRecomp PRIVATE
+        NESRECOMP_HEADROOM_COUNTERS=0
+    )
     target_include_directories(Mother1NESRecomp PRIVATE
         "${CMAKE_SOURCE_DIR}"
         "${NESRECOMP_ROOT}/runner/cyc"

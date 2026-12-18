@@ -31,6 +31,7 @@
 #include "recomp_runtime_ui.h"
 
 #if defined(CYC_WITH_SDL)
+#include <SDL.h>
 #include "tinyfiledialogs.h"
 #endif
 
@@ -253,13 +254,50 @@ static int signed_mod(int delta, int period) {
     return r;
 }
 
+static unsigned m1_effective_present_rate(void) {
+    if (s_m1.smooth_mode != M1_SMOOTH_120) return 0u;
+#if defined(CYC_WITH_SDL)
+    /* On 60Hz displays with VSync enabled, presenting 120Hz sub-frames stalls every
+     * frame across two VBlanks (dropping to 30fps slow-motion). Only enable 120Hz
+     * sub-frame presentation when the active display supports >= 90Hz. */
+    if (SDL_WasInit(SDL_INIT_VIDEO)) {
+        SDL_DisplayMode dm;
+        if (SDL_GetDesktopDisplayMode(0, &dm) == 0 && dm.refresh_rate > 0 && dm.refresh_rate < 90) {
+            return 0u;
+        }
+    }
+#endif
+    return 120u;
+}
+
 static void apply_smooth_policy(void) {
     bool smooth_on = (s_m1.smooth_mode != M1_SMOOTH_STOCK);
+    /* Keep extra_scanlines = 0 so nesrecomp's fast hw_native_interval engine stays active
+     * (setting extra_scanlines > 0 disables native intervals and adds +49% CPU/PPU work,
+     * which drops performance below 60fps on desktop CPUs; Mother 1 overworld is already
+     * full 60Hz without overclocking scanlines). */
     if (cyc_extra_scanlines_supported()) {
-        cyc_set_extra_scanlines(smooth_on ? 128u : 0u);
+        cyc_set_extra_scanlines(0u);
     }
     cyc_render_capture_background(smooth_on && s_m1.remove_flicker);
-    s_extras.present_rate = (s_m1.smooth_mode == M1_SMOOTH_120) ? 120u : 0u;
+    s_extras.present_rate = m1_effective_present_rate();
+}
+
+static uint64_t m1_fnv1a64(const uint8_t *data, size_t len) {
+    uint64_t h = 0xcbf29ce484222325ULL;
+    for (size_t i = 0; i < len; ++i) {
+        h ^= (uint64_t)data[i];
+        h *= 0x100000001b3ULL;
+    }
+    return h;
+}
+
+/* FNV-1a 64-bit digest of Mother 1 USA fixed engine banks $C000-$FFFF (PRG 0x38000..0x3FFFF). */
+static const uint64_t k_m1_usa_fixed_banks_fnv1a = 0xd05d75a65cc03ce5ULL;
+
+static bool m1_prg_fixed_banks_compatible(const uint8_t *prg, uint32_t prg_len) {
+    if (!prg || prg_len != 262144u) return false;
+    return m1_fnv1a64(prg + 0x38000u, 0x8000u) == k_m1_usa_fixed_banks_fnv1a;
 }
 
 /* ========================================================================= */
@@ -327,16 +365,15 @@ static bool parse_ines_pointers(const uint8_t *img, size_t sz,
 }
 
 static bool prg_is_native_code_compatible(const uint8_t *new_prg, uint32_t new_prg_len) {
-    if (!s_m1.base_captured || !s_m1.base_prg || new_prg_len != s_m1.base_prg_len)
-        return false;
-    if (new_prg_len < 0x40000u) return false;
+    if (new_prg_len != 262144u) return false;
     /* All core engine code in Mother 1 resides in the fixed banks $C000-$FFFF
      * (PRG offsets 0x38000..0x3FFFF). US-based text translations (such as PT-BR)
      * leave these banks byte-identical while modifying data/pointer banks;
-     * NESRECOMP_NATIVE_PRG_GUARDS still verifies any banked chunk per-byte. */
-    if (memcmp(new_prg + 0x38000u, s_m1.base_prg + 0x38000u, 0x8000u) != 0)
-        return false;
-    return true;
+     * NESRECOMP_NATIVE_PRG_GUARDS verifies every banked chunk and data read. */
+    if (s_m1.base_captured && s_m1.base_prg && s_m1.base_prg_len == new_prg_len) {
+        return memcmp(new_prg + 0x38000u, s_m1.base_prg + 0x38000u, 0x8000u) == 0;
+    }
+    return m1_prg_fixed_banks_compatible(new_prg, new_prg_len);
 }
 
 static bool apply_language_rom_file(int slot, const char *path, bool allow_hotswap) {
@@ -633,7 +670,8 @@ static bool m1_detect_overworld(const uint8_t *ram, int *cam_x_out, int *cam_y_o
     return true;
 }
 
-/* Paint a full overworld background canvas from (world_x0, world_y0) of size (w x h). */
+/* Paint a full overworld background canvas from (world_x0, world_y0) of size (w x h).
+ * Loops by 16x16 metatile (4x fewer map lookups) and pre-resolves the 4x1KB CHR pages. */
 static void m1_render_overworld_bg(uint32_t *out, uint8_t *opaque_out, int w, int h,
                                    const uint8_t *ram, int world_x0, int world_y0, uint16_t bg_table) {
     uint32_t bg_colors[4][4];
@@ -645,34 +683,61 @@ static void m1_render_overworld_bg(uint32_t *out, uint8_t *opaque_out, int w, in
         bg_colors[p][3] = cyc_render_color(p * 4 + 3);
     }
 
-    int start_tx8 = (world_x0 >= 0) ? (world_x0 >> 3) : ((world_x0 - 7) >> 3);
-    int start_ty8 = (world_y0 >= 0) ? (world_y0 >> 3) : ((world_y0 - 7) >> 3);
-    int end_tx8   = ((world_x0 + w - 1) >= 0) ? ((world_x0 + w - 1) >> 3) : ((world_x0 + w - 8) >> 3);
-    int end_ty8   = ((world_y0 + h - 1) >= 0) ? ((world_y0 + h - 1) >> 3) : ((world_y0 + h - 8) >> 3);
+    /* Pre-resolve the 2x1KB CHR banks covering overworld tiles 0x00..0x7F in bg_table. */
+    const uint8_t *chr_bank[2] = { NULL, NULL };
+    if (hw_cart.chr) {
+        for (int b = 0; b < 2; ++b) {
+            uint32_t idx = hw_cart_chr_index((uint16_t)((bg_table + (uint16_t)(b << 10)) & 0x1FFFu));
+            if (hw_cart.chr_ram || idx + 1024u <= hw_cart.chr_len) {
+                chr_bank[b] = hw_cart.chr + idx;
+            }
+        }
+    }
 
-    for (int ty8 = start_ty8; ty8 <= end_ty8; ++ty8) {
-        int dst_y0 = ty8 * 8 - world_y0;
-        for (int tx8 = start_tx8; tx8 <= end_tx8; ++tx8) {
-            int dst_x0 = tx8 * 8 - world_x0;
-            uint8_t pal = 0;
-            uint8_t tile_id = m1_decode_8x8_tile_id(ram, tx8, ty8, &pal);
-            uint16_t pat = (uint16_t)(bg_table + ((uint16_t)tile_id << 4));
+    int start_mtx = (world_x0 >= 0) ? (world_x0 >> 4) : ((world_x0 - 15) >> 4);
+    int start_mty = (world_y0 >= 0) ? (world_y0 >> 4) : ((world_y0 - 15) >> 4);
+    int end_mtx   = ((world_x0 + w - 1) >= 0) ? ((world_x0 + w - 1) >> 4) : ((world_x0 + w - 16) >> 4);
+    int end_mty   = ((world_y0 + h - 1) >= 0) ? ((world_y0 + h - 1) >> 4) : ((world_y0 + h - 16) >> 4);
 
-            for (int row = 0; row < 8; ++row) {
-                int y = dst_y0 + row;
-                if (y < 0 || y >= h) continue;
-                uint8_t lo = cyc_render_chr((uint16_t)(pat + row));
-                uint8_t hi = cyc_render_chr((uint16_t)(pat + row + 8));
-                uint32_t *dst_row = out + (size_t)y * (size_t)w;
-                uint8_t  *opq_row = opaque_out ? (opaque_out + (size_t)y * (size_t)w) : NULL;
+    for (int mty = start_mty; mty <= end_mty; ++mty) {
+        int mt_y0 = mty * 16 - world_y0;
+        for (int mtx = start_mtx; mtx <= end_mtx; ++mtx) {
+            int mt_x0 = mtx * 16 - world_x0;
+            M1Metatile mt;
+            if (!m1_decode_metatile(ram, mtx, mty, &mt)) {
+                mt.tile[0] = mt.tile[1] = mt.tile[2] = mt.tile[3] = 0;
+                mt.pal = 0;
+            }
+            const uint32_t *pal_lut = bg_colors[mt.pal];
 
-                for (int col = 0; col < 8; ++col) {
-                    int x = dst_x0 + col;
-                    if (x < 0 || x >= w) continue;
-                    int bit = 7 - col;
-                    uint8_t px = (uint8_t)(((lo >> bit) & 1u) | (((hi >> bit) & 1u) << 1));
-                    dst_row[x] = bg_colors[pal][px];
-                    if (opq_row) opq_row[x] = (px != 0) ? 1u : 0u;
+            for (int corner = 0; corner < 4; ++corner) {
+                int dst_x0 = mt_x0 + ((corner & 1) << 3);
+                int dst_y0 = mt_y0 + ((corner >> 1) << 3);
+                if (dst_x0 >= w || dst_x0 + 8 <= 0 || dst_y0 >= h || dst_y0 + 8 <= 0) continue;
+
+                uint8_t tile_id = mt.tile[corner] & 0x7Fu;
+                const uint8_t *tptr = chr_bank[tile_id >> 6];
+                uint16_t pat_off = (uint16_t)((tile_id & 0x3Fu) << 4);
+                uint16_t pat_abs = (uint16_t)(bg_table + ((uint16_t)tile_id << 4));
+
+                int r0 = (dst_y0 < 0) ? -dst_y0 : 0;
+                int r1 = (dst_y0 + 8 > h) ? (h - dst_y0) : 8;
+                int c0 = (dst_x0 < 0) ? -dst_x0 : 0;
+                int c1 = (dst_x0 + 8 > w) ? (w - dst_x0) : 8;
+
+                for (int row = r0; row < r1; ++row) {
+                    int y = dst_y0 + row;
+                    uint8_t lo = tptr ? tptr[pat_off + row]     : cyc_render_chr((uint16_t)(pat_abs + row));
+                    uint8_t hi = tptr ? tptr[pat_off + row + 8] : cyc_render_chr((uint16_t)(pat_abs + row + 8));
+                    uint32_t *dst_row = out + (size_t)y * (size_t)w + (size_t)dst_x0;
+                    uint8_t  *opq_row = opaque_out ? (opaque_out + (size_t)y * (size_t)w + (size_t)dst_x0) : NULL;
+
+                    for (int col = c0; col < c1; ++col) {
+                        int bit = 7 - col;
+                        uint8_t px = (uint8_t)(((lo >> bit) & 1u) | (((hi >> bit) & 1u) << 1));
+                        dst_row[col] = pal_lut[px];
+                        if (opq_row) opq_row[col] = (px != 0) ? 1u : 0u;
+                    }
                 }
             }
         }
@@ -878,18 +943,27 @@ static void m1_compose_frame_snapshot(void) {
     s_m1.prev_palette = cur_pal;
     s_m1.prev_valid   = true;
 
-    /* Render padded overworld background (w + 32 x 240 + 32) centered around cam_x/cam_y. */
+    /* Only render the +32px padded border when Ultra 120fps interpolation is active;
+     * in 60fps/Stock modes render exact (w x 240) directly into phase0_fb! */
+    static uint8_t full_opq[M1_MAX_W * M1_H];
     int pad_w = w + M1_PAD * 2;
     int pad_h = M1_H + M1_PAD * 2;
-    int world_x0 = cam_x - native_x0 - M1_PAD;
-    int world_y0 = cam_y - M1_PAD;
-    m1_render_overworld_bg(s_m1.pad_bg, s_m1.pad_bg_opaque, pad_w, pad_h, ram, world_x0, world_y0, bg_table);
-
-    /* Extract phase-0 full wide background into phase0_fb. */
-    for (int y = 0; y < M1_H; ++y) {
-        memcpy(s_m1.phase0_fb + (size_t)y * (size_t)w,
-               s_m1.pad_bg + (size_t)(y + M1_PAD) * (size_t)pad_w + (size_t)M1_PAD,
-               (size_t)w * sizeof(uint32_t));
+    if (s_m1.smooth_mode == M1_SMOOTH_120) {
+        int world_x0 = cam_x - native_x0 - M1_PAD;
+        int world_y0 = cam_y - M1_PAD;
+        m1_render_overworld_bg(s_m1.pad_bg, s_m1.pad_bg_opaque, pad_w, pad_h, ram, world_x0, world_y0, bg_table);
+        for (int y = 0; y < M1_H; ++y) {
+            memcpy(s_m1.phase0_fb + (size_t)y * (size_t)w,
+                   s_m1.pad_bg + (size_t)(y + M1_PAD) * (size_t)pad_w + (size_t)M1_PAD,
+                   (size_t)w * sizeof(uint32_t));
+            memcpy(full_opq + (size_t)y * (size_t)w,
+                   s_m1.pad_bg_opaque + (size_t)(y + M1_PAD) * (size_t)pad_w + (size_t)M1_PAD,
+                   (size_t)w);
+        }
+    } else {
+        int world_x0 = cam_x - native_x0;
+        int world_y0 = cam_y;
+        m1_render_overworld_bg(s_m1.phase0_fb, full_opq, w, M1_H, ram, world_x0, world_y0, bg_table);
     }
 
     /* Capture all SPRITE_OBJECTS ($300) including widescreen margin objects. */
@@ -944,14 +1018,10 @@ static void m1_compose_frame_snapshot(void) {
          * composite ALL SPRITE_OBJECTS cleanly clipped behind UI windows, then draw OAM
          * system slots 0..3 (menu cursors) on top of everything! */
         const uint8_t *native_opq = cyc_frame_bg_opaque();
-        static uint8_t full_opq[M1_MAX_W * M1_H];
-        for (int y = 0; y < M1_H; ++y) {
-            uint32_t *fb_row  = s_m1.phase0_fb + (size_t)y * (size_t)w;
-            uint8_t  *opq_row = full_opq + (size_t)y * (size_t)w;
-            memcpy(opq_row,
-                   s_m1.pad_bg_opaque + (size_t)(y + M1_PAD) * (size_t)pad_w + (size_t)M1_PAD,
-                   (size_t)w);
-            if (s_m1.has_ui_overlay) {
+        if (s_m1.has_ui_overlay) {
+            for (int y = 0; y < M1_H; ++y) {
+                uint32_t *fb_row  = s_m1.phase0_fb + (size_t)y * (size_t)w;
+                uint8_t  *opq_row = full_opq + (size_t)y * (size_t)w;
                 const uint32_t *hw_row  = hw_bg + (size_t)y * 256u;
                 const uint8_t  *nop_row = native_opq + (size_t)y * 256u;
                 const uint8_t  *mk_row  = s_m1.ui_overlay_mask + (size_t)y * 256u;
@@ -993,11 +1063,7 @@ static void m1_compose_frame_snapshot(void) {
         /* Stock center picture + extended widescreen overworld margins + clean top/bottom 8px
          * overscan rows (preventing NES vertical-scroll nametable wrap lines in widescreen). */
         int copy_w = 256 - clip_left;
-        static uint8_t margin_opq[M1_MAX_W * M1_H];
         for (int y = 0; y < M1_H; ++y) {
-            memcpy(margin_opq + (size_t)y * (size_t)w,
-                   s_m1.pad_bg_opaque + (size_t)(y + M1_PAD) * (size_t)pad_w + (size_t)M1_PAD,
-                   (size_t)w);
             if (y >= 8 && y < M1_H - 8) {
                 memcpy(s_m1.phase0_fb + (size_t)y * (size_t)w + (size_t)(native_x0 + clip_left),
                        native + (size_t)y * 256u + (size_t)clip_left,
@@ -1012,7 +1078,7 @@ static void m1_compose_frame_snapshot(void) {
                 }
             }
         }
-        m1_draw_snap_sprites(s_m1.phase0_fb, margin_opq,
+        m1_draw_snap_sprites(s_m1.phase0_fb, full_opq,
                              s_m1.has_ui_overlay ? s_m1.ui_overlay_mask : NULL,
                              w, M1_H, native_x0, clip_left, true, true, 0.0);
     }
@@ -1371,6 +1437,19 @@ static void m1_power_on(void *ctx) {
 
     auto_discover_language_roms();
     capture_base_image_if_compiled();
+
+    /* If the user booted directly with a US-compatible translation ROM (e.g. PT-BR),
+     * cyc_host disabled native mode because the whole-PRG hash differed. Re-enable native
+     * compiled C whenever fixed engine banks $C000-$FFFF are byte-identical! */
+    if (cyc_prg_hash() != cyc_native_prg_hash &&
+        m1_prg_fixed_banks_compatible(hw_cart.prg, hw_cart.prg_len)) {
+#if NESRECOMP_NATIVE_PRG_GUARDS
+        hw_prg_guard_load();
+#endif
+        cyc_run_native = true;
+        s_m1.running_native_compatible = true;
+        fprintf(stderr, "[Mother1] US-compatible translation ROM detected; running native recompiled C!\n");
+    }
 
     /* If user saved a preferred language ROM in config.ini (or passed --lang/--lang-rom)
      * and booted with the base compiled USA ROM, apply it automatically!
