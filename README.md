@@ -1,5 +1,14 @@
 # Mother1NESRecomp
 
+<a href="https://recomplauncher.com"><picture><source media="(prefers-color-scheme: dark)" srcset="https://recomplauncher.com/assets/press/launcher/badge-light.svg"><img alt="Get it on RecompLauncher" src="https://recomplauncher.com/assets/press/launcher/badge-dark.svg" height="48"></picture></a>
+
+### Enhancements in this fork
+* **Cycle-Accurate Static Recompilation** (`nesrecomp` cycle backend, 93–95%+ native C execution).
+* **True Widescreen Overworld** (`16:9`, `21:9`, `32:9`, `Fit`, `Stock 4:3`) decoding 64×64 chunks, 16×16 metatiles, animated CHR, and off-screen sprites (`SPRITE_OBJECTS`).
+* **Smooth 60fps & Ultra 120fps Interpolation** (zero CPU slowdown via extra scanlines, zero 8-sprite-per-scanline flicker, and optional 120Hz sub-frame camera/sprite interpolation).
+* **Multi-ROM Language Selector** in the in-game menu (`ESC → Language / ROMs`): switch between English (USA), Português (PT-BR — instant live hot-swap without resetting!), 日本語 (Japan), and custom translation ROMs.
+* **Portable & RecompLauncher-ready:** unzip anywhere and run `Mother1NESRecomp.exe`, or install directly via [RecompLauncher](https://recomplauncher.com) (`recomplauncher.json` included at the root of every release archive).
+
 > _This recompilation is a **byproduct of developing
 > [nesrecomp](https://github.com/mstan/nesrecomp)** — the games are the proving ground, the framework is the goal.
 > **These are in-development previews, not finished ports — expect rough

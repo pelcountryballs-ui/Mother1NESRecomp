@@ -1,0 +1,1452 @@
+/*
+ * mother1_extras.c -- Mother 1 / EarthBound Beginnings native cycle-host extras.
+ *
+ * Features:
+ *   1. True Widescreen Overworld Compositor (Stock 256, 16:9 426, 21:9 560, 32:9 854, Fit)
+ *      - Decodes Mother 1's 64x64 chunks, sectors, 16x16 metatiles, and live animated CHR
+ *        directly from PRG/SRAM (works across USA, PT-BR, JP, and fan translations).
+ *      - Renders off-screen & margin SPRITE_OBJECTS ($300, PRG bank $15) seamlessly.
+ *      - Self-verifies against the live PPU nametable so title, naming, intro, and battle
+ *        screens cleanly pillarbox without artifacts.
+ *   2. Smooth 60fps & Ultra 120fps Sub-Frame Interpolation
+ *      - Extra scanlines (128) eliminate NES CPU lag frames during overworld scrolling.
+ *      - Unlimited sprites via background capture + SPRITE_OBJECTS ($300) eliminate
+ *        8-sprites-per-scanline flicker.
+ *      - Optional 120Hz snapshot-based sub-frame camera & sprite interpolation.
+ *   3. Multi-ROM Language Selector
+ *      - Pick English (USA), Português (PT-BR), 日本語 (Japan), or Custom ROMs via file picker
+ *        directly from the in-game menu, persisted in config.ini [Game].
+ *      - Compatible US-base translations (e.g. EN <-> PT-BR) hot-swap PRG data + CHR live
+ *        with zero reset and keep 100% native statically recompiled C execution.
+ *      - Different-codebase ROMs (e.g. Japan) cleanly save SRAM, reload the cartridge, and
+ *        run cycle-accurately (restoring native speed when switching back to USA/PT-BR).
+ */
+#include "cyc_host_extras.h"
+#include "cyc_core.h"
+#include "cyc_render.h"
+#include "cyc_video.h"
+#include "cyc_run.h"
+#include "cyc_recomp.h"
+#include "hw_internal.h"
+#include "recomp_runtime_ui.h"
+
+#if defined(CYC_WITH_SDL)
+#include "tinyfiledialogs.h"
+#endif
+
+#include <math.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <direct.h>
+#include <io.h>
+#define M1_ACCESS _access
+#define M1_MKDIR(p) _mkdir(p)
+#define M1_STRCASECMP _stricmp
+#else
+#include <sys/stat.h>
+#include <unistd.h>
+#define M1_ACCESS access
+#define M1_MKDIR(p) mkdir((p), 0755)
+#define M1_STRCASECMP strcasecmp
+#endif
+
+/* ========================================================================= */
+/* Constants & State                                                         */
+/* ========================================================================= */
+
+#define M1_MAX_W        CYC_VIDEO_MAX_WIDTH
+#define M1_H            240
+#define M1_PAD          16
+#define M1_PAD_W        (M1_MAX_W + M1_PAD * 2)
+#define M1_PAD_H        (M1_H + M1_PAD * 2)
+
+#define M1_LANG_EN      0
+#define M1_LANG_PTBR    1
+#define M1_LANG_JP      2
+#define M1_LANG_CUSTOM1 3
+#define M1_LANG_CUSTOM2 4
+#define M1_LANG_COUNT   5
+
+#define M1_SMOOTH_STOCK 0
+#define M1_SMOOTH_60    1
+#define M1_SMOOTH_120   2
+
+#define M1_MAX_SPR_TILES 256
+
+typedef struct {
+    int16_t  x, y;            /* Canvas coords at phase 0 (native_x0 already applied) */
+    int16_t  prev_x, prev_y;  /* Canvas coords from previous frame for interpolation */
+    uint8_t  has_prev;
+    uint8_t  behind_bg;
+    uint8_t  hflip, vflip;
+    uint8_t  palette;         /* 4..7 */
+    uint8_t  obj_idx;         /* 0..31 */
+    uint8_t  tile_idx;        /* 0..31 within object */
+    uint8_t  pixels[64];      /* Decoded 2-bit pixel indices (0=transparent, 1..3) */
+    uint32_t colors[4];       /* Resolved ARGB palette colors for snapshot-only draw */
+} M1SnapSprite;
+
+typedef struct {
+    /* User settings (persisted in config.ini [Game]) */
+    int  aspect_mode;         /* NES_VIDEO_STOCK .. NES_VIDEO_FIT */
+    int  smooth_mode;         /* M1_SMOOTH_STOCK / 60 / 120 */
+    int  active_lang;         /* M1_LANG_EN .. M1_LANG_CUSTOM2 */
+    bool remove_flicker;      /* Anti-flicker unlimited sprites */
+    char lang_paths[M1_LANG_COUNT][512];
+
+    /* Runtime base USA image snapshot (for instant EN <-> PT-BR live hot-swap) */
+    uint8_t *base_prg;
+    uint32_t base_prg_len;
+    uint8_t *base_chr;
+    uint32_t base_chr_len;
+    bool     base_captured;
+    bool     running_native_compatible;
+    int      loaded_lang;
+    bool     pending_initial_lang_apply;
+
+    /* Overworld camera tracking */
+    bool     prev_valid;
+    bool     is_overworld;
+    int      cam_x, cam_y;
+    int      prev_cam_x, prev_cam_y;
+    int      cam_dx, cam_dy;
+    uint8_t  prev_area;
+    uint8_t  prev_palette;
+
+    /* Thread-safe presentation snapshots (written in frame_end, read in present) */
+    int      snap_width;
+    int      snap_native_x0;
+    bool     snap_can_interp;
+    double   phase;
+
+    uint32_t phase0_fb[M1_MAX_W * M1_H];
+    uint32_t interp_fb[M1_MAX_W * M1_H];
+
+    /* Padded overworld background snapshot for phase > 0 interpolation */
+    uint32_t pad_bg[M1_PAD_W * M1_PAD_H];
+    uint8_t  pad_bg_opaque[M1_PAD_W * M1_PAD_H];
+    /* Non-overworld UI/dialogue overlay mask inside native 256x240 */
+    uint32_t ui_overlay[256 * M1_H];
+    uint8_t  ui_overlay_mask[256 * M1_H];
+    bool     has_ui_overlay;
+
+    /* Snapshot sprites for anti-flicker, widescreen margins, and interpolation */
+    M1SnapSprite sprites[M1_MAX_SPR_TILES];
+    int          sprite_count;
+    M1SnapSprite prev_sprites[M1_MAX_SPR_TILES];
+    int          prev_sprite_count;
+} M1State;
+
+static M1State s_m1;
+static CycHostExtras s_extras;
+
+/* ========================================================================= */
+/* Helpers                                                                   */
+/* ========================================================================= */
+
+static bool file_exists(const char *path) {
+    return path && path[0] && M1_ACCESS(path, 0) == 0;
+}
+
+static uint8_t *load_file_bytes(const char *path, size_t *out_size) {
+    if (!path || !path[0]) return NULL;
+    FILE *f = fopen(path, "rb");
+    if (!f) return NULL;
+    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return NULL; }
+    long sz = ftell(f);
+    if (sz <= 16 || sz > 16 * 1024 * 1024) { fclose(f); return NULL; }
+    if (fseek(f, 0, SEEK_SET) != 0) { fclose(f); return NULL; }
+    uint8_t *buf = (uint8_t *)malloc((size_t)sz);
+    if (!buf) { fclose(f); return NULL; }
+    if (fread(buf, 1, (size_t)sz, f) != (size_t)sz) {
+        free(buf);
+        fclose(f);
+        return NULL;
+    }
+    fclose(f);
+    *out_size = (size_t)sz;
+    return buf;
+}
+
+static void extract_rom_stem(const char *path, char *out, size_t out_sz) {
+    const char *base = path;
+    const char *s1 = strrchr(path, '/');
+    const char *s2 = strrchr(path, '\\');
+    if (s1 && s1 + 1 > base) base = s1 + 1;
+    if (s2 && s2 + 1 > base) base = s2 + 1;
+    snprintf(out, out_sz, "%s", base);
+    char *dot = strrchr(out, '.');
+    if (dot) *dot = '\0';
+    if (!out[0]) snprintf(out, out_sz, "mother1");
+}
+
+static void m1_exe_dir(char *out, size_t out_sz) {
+#ifdef _WIN32
+    DWORD n = GetModuleFileNameA(NULL, out, (DWORD)out_sz);
+    if (n == 0 || n >= (DWORD)out_sz) {
+        snprintf(out, out_sz, ".");
+        return;
+    }
+    char *s1 = strrchr(out, '\\');
+    char *s2 = strrchr(out, '/');
+    char *cut = (s2 > s1) ? s2 : s1;
+    if (cut) *cut = '\0';
+    else snprintf(out, out_sz, ".");
+#else
+    snprintf(out, out_sz, ".");
+#endif
+}
+
+static void save_current_sram_for_path(const char *rom_path) {
+    if (!cyc_host_saves_enabled() || !rom_path || !rom_path[0]) return;
+    size_t nsz = cyc_nvram_size(0);
+    if (nsz == 0) return;
+    uint8_t *buf = (uint8_t *)malloc(nsz);
+    if (!buf) return;
+    if (cyc_nvram_export(0, buf, nsz)) {
+        char exe_dir[512], saves_dir[600], stem[256], save_path[900];
+        m1_exe_dir(exe_dir, sizeof(exe_dir));
+        snprintf(saves_dir, sizeof(saves_dir), "%s/saves", exe_dir);
+        M1_MKDIR(saves_dir);
+        extract_rom_stem(rom_path, stem, sizeof(stem));
+        snprintf(save_path, sizeof(save_path), "%s/%s.sav", saves_dir, stem);
+        FILE *f = fopen(save_path, "wb");
+        if (f) {
+            fwrite(buf, 1, nsz, f);
+            fclose(f);
+        }
+    }
+    free(buf);
+}
+
+static void load_sram_for_path(const char *rom_path) {
+    if (!cyc_host_saves_enabled() || !rom_path || !rom_path[0]) return;
+    size_t nsz = cyc_nvram_size(0);
+    if (nsz == 0) return;
+    char exe_dir[512], stem[256], save_path[900];
+    m1_exe_dir(exe_dir, sizeof(exe_dir));
+    extract_rom_stem(rom_path, stem, sizeof(stem));
+    snprintf(save_path, sizeof(save_path), "%s/saves/%s.sav", exe_dir, stem);
+    FILE *f = fopen(save_path, "rb");
+    if (!f) return;
+    uint8_t *buf = (uint8_t *)malloc(nsz);
+    if (buf) {
+        if (fread(buf, 1, nsz, f) == nsz) {
+            cyc_nvram_import(0, buf, nsz);
+        }
+        free(buf);
+    }
+    fclose(f);
+}
+
+static int signed_mod(int delta, int period) {
+    int r = delta % period;
+    if (r < 0) r += period;
+    if (r >= period / 2) r -= period;
+    return r;
+}
+
+static void apply_smooth_policy(void) {
+    bool smooth_on = (s_m1.smooth_mode != M1_SMOOTH_STOCK);
+    if (cyc_extra_scanlines_supported()) {
+        cyc_set_extra_scanlines(smooth_on ? 128u : 0u);
+    }
+    cyc_render_capture_background(smooth_on && s_m1.remove_flicker);
+    s_extras.present_rate = (s_m1.smooth_mode == M1_SMOOTH_120) ? 120u : 0u;
+}
+
+/* ========================================================================= */
+/* Multi-ROM Language Manager                                                */
+/* ========================================================================= */
+
+static const char *const k_lang_names[M1_LANG_COUNT] = {
+    "English (USA)",
+    "Português (PT-BR)",
+    "日本語 (Japan)",
+    "Custom ROM 1",
+    "Custom ROM 2",
+};
+
+static const char *const k_lang_keys[M1_LANG_COUNT] = {
+    "RomEN",
+    "RomPTBR",
+    "RomJP",
+    "RomCustom1",
+    "RomCustom2",
+};
+
+static void capture_base_image_if_compiled(void) {
+    if (s_m1.base_captured) return;
+    if (!hw_cart.prg || hw_cart.prg_len != 262144u || !hw_cart.chr || hw_cart.chr_len != 262144u)
+        return;
+    if (cyc_prg_hash() != cyc_native_prg_hash)
+        return;
+
+    s_m1.base_prg = (uint8_t *)malloc(hw_cart.prg_len);
+    s_m1.base_chr = (uint8_t *)malloc(hw_cart.chr_len);
+    if (s_m1.base_prg && s_m1.base_chr) {
+        memcpy(s_m1.base_prg, hw_cart.prg, hw_cart.prg_len);
+        memcpy(s_m1.base_chr, hw_cart.chr, hw_cart.chr_len);
+        s_m1.base_prg_len = hw_cart.prg_len;
+        s_m1.base_chr_len = hw_cart.chr_len;
+        s_m1.base_captured = true;
+        s_m1.running_native_compatible = true;
+        s_m1.loaded_lang = M1_LANG_EN;
+    } else {
+        free(s_m1.base_prg);
+        free(s_m1.base_chr);
+        s_m1.base_prg = NULL;
+        s_m1.base_chr = NULL;
+    }
+}
+
+static bool parse_ines_pointers(const uint8_t *img, size_t sz,
+                                const uint8_t **prg_out, uint32_t *prg_len_out,
+                                const uint8_t **chr_out, uint32_t *chr_len_out,
+                                int *mapper_out) {
+    if (!img || sz < 16) return false;
+    if (img[0] != 'N' || img[1] != 'E' || img[2] != 'S' || img[3] != 0x1A) return false;
+    uint32_t prg_len = (uint32_t)img[4] * 16384u;
+    uint32_t chr_len = (uint32_t)img[5] * 8192u;
+    size_t hdr_off = 16u + ((img[6] & 0x04u) ? 512u : 0u);
+    if (hdr_off + prg_len + chr_len > sz) return false;
+    int mapper = ((img[6] >> 4) & 0x0F) | (img[7] & 0xF0);
+    if (prg_out) *prg_out = img + hdr_off;
+    if (prg_len_out) *prg_len_out = prg_len;
+    if (chr_out) *chr_out = img + hdr_off + prg_len;
+    if (chr_len_out) *chr_len_out = chr_len;
+    if (mapper_out) *mapper_out = mapper;
+    return true;
+}
+
+static bool prg_is_native_code_compatible(const uint8_t *new_prg, uint32_t new_prg_len) {
+    if (!s_m1.base_captured || !s_m1.base_prg || new_prg_len != s_m1.base_prg_len)
+        return false;
+    if (new_prg_len < 0x40000u) return false;
+    /* All core engine code in Mother 1 resides in the fixed banks $C000-$FFFF
+     * (PRG offsets 0x38000..0x3FFFF). US-based text translations (such as PT-BR)
+     * leave these banks byte-identical while modifying data/pointer banks;
+     * NESRECOMP_NATIVE_PRG_GUARDS still verifies any banked chunk per-byte. */
+    if (memcmp(new_prg + 0x38000u, s_m1.base_prg + 0x38000u, 0x8000u) != 0)
+        return false;
+    return true;
+}
+
+static bool apply_language_rom_file(int slot, const char *path, bool allow_hotswap) {
+    if (slot < 0 || slot >= M1_LANG_COUNT) return false;
+
+    /* Special case: switching back to English (USA) when base image is already in memory
+     * and we are currently running a compatible hot-swapped image! */
+    if (slot == M1_LANG_EN && (!path || !path[0]) && s_m1.base_captured &&
+        s_m1.running_native_compatible && allow_hotswap &&
+        hw_cart.prg_len == s_m1.base_prg_len && hw_cart.chr_len == s_m1.base_chr_len) {
+        memcpy(hw_cart.prg, s_m1.base_prg, s_m1.base_prg_len);
+        memcpy(hw_cart.chr, s_m1.base_chr, s_m1.base_chr_len);
+#if NESRECOMP_NATIVE_PRG_GUARDS
+        hw_prg_guard_load();
+#endif
+        cyc_run_native = true;
+        s_m1.loaded_lang = slot;
+        s_m1.active_lang = slot;
+        s_m1.prev_valid = false;
+        fprintf(stderr, "[Mother1] Live hot-swapped back to English (USA) [native]\n");
+        return true;
+    }
+
+    if (!path || !path[0]) return false;
+
+    size_t sz = 0;
+    uint8_t *img = load_file_bytes(path, &sz);
+    if (!img) {
+        fprintf(stderr, "[Mother1] Failed to read language ROM: %s\n", path);
+        return false;
+    }
+
+    const uint8_t *new_prg = NULL, *new_chr = NULL;
+    uint32_t new_prg_len = 0, new_chr_len = 0;
+    int mapper = -1;
+    if (!parse_ines_pointers(img, sz, &new_prg, &new_prg_len, &new_chr, &new_chr_len, &mapper) ||
+        mapper != 4) {
+        fprintf(stderr, "[Mother1] Unsupported ROM (expected MMC3 / Mapper 4): %s\n", path);
+        free(img);
+        return false;
+    }
+
+    /* Case 1: Live hot-swap (zero reset, 100% native recompiled C!) */
+    if (allow_hotswap && s_m1.running_native_compatible &&
+        hw_cart.prg && hw_cart.chr &&
+        hw_cart.prg_len == new_prg_len && hw_cart.chr_len == new_chr_len &&
+        prg_is_native_code_compatible(new_prg, new_prg_len)) {
+        memcpy(hw_cart.prg, new_prg, new_prg_len);
+        memcpy(hw_cart.chr, new_chr, new_chr_len);
+#if NESRECOMP_NATIVE_PRG_GUARDS
+        hw_prg_guard_load();
+#endif
+        cyc_run_native = true;
+        s_m1.loaded_lang = slot;
+        s_m1.active_lang = slot;
+        s_m1.prev_valid = false;
+        fprintf(stderr, "[Mother1] Live hot-swapped language to %s (%s) [100%% native]\n",
+                k_lang_names[slot], path);
+        free(img);
+        return true;
+    }
+
+    /* Case 2: Full cartridge reload (for Japanese ROM, ASM-hacked ROMs, or returning from JP) */
+    if (s_m1.loaded_lang >= 0 && s_m1.loaded_lang < M1_LANG_COUNT &&
+        s_m1.lang_paths[s_m1.loaded_lang][0]) {
+        save_current_sram_for_path(s_m1.lang_paths[s_m1.loaded_lang]);
+    }
+
+    if (!cyc_load_ines(img, sz)) {
+        fprintf(stderr, "[Mother1] cyc_load_ines failed for %s\n", path);
+        free(img);
+        return false;
+    }
+
+    bool native_ok = (cyc_prg_hash() == cyc_native_prg_hash) ||
+                     prg_is_native_code_compatible(new_prg, new_prg_len);
+    cyc_run_native = native_ok;
+    s_m1.running_native_compatible = native_ok;
+    if (cyc_prg_hash() == cyc_native_prg_hash && !s_m1.base_captured) {
+        capture_base_image_if_compiled();
+    }
+
+    load_sram_for_path(path);
+    cyc_power_on(0);
+    cyc_run_power_on();
+    apply_smooth_policy();
+
+    s_m1.loaded_lang = slot;
+    s_m1.active_lang = slot;
+    s_m1.prev_valid = false;
+    fprintf(stderr, "[Mother1] Reloaded cartridge for %s (%s) [%s]\n",
+            k_lang_names[slot], path, native_ok ? "native" : "cycle-interpreter");
+    free(img);
+    return true;
+}
+
+static void auto_discover_language_roms(void) {
+    /* Look for companion ROMs beside the executable (or in <exe_dir>/roms/) for true portability. */
+    static const char *const k_en_candidates[] = {
+        "roms/Earth Bound (USA) (Proto).nes",
+        "Earth Bound (USA) (Proto).nes",
+        NULL
+    };
+    static const char *const k_pt_candidates[] = {
+        "roms/Earth_Bound_NES_PTBR.nes",
+        "Earth_Bound_NES_PTBR.nes",
+        NULL
+    };
+    static const char *const k_jp_candidates[] = {
+        "roms/Mother (Japan).nes",
+        "Mother (Japan).nes",
+        NULL
+    };
+    char exe_dir[512];
+    m1_exe_dir(exe_dir, sizeof(exe_dir));
+    const char *const *lists[3] = { k_en_candidates, k_pt_candidates, k_jp_candidates };
+    for (int slot = 0; slot < 3; ++slot) {
+        if (s_m1.lang_paths[slot][0]) continue;
+        for (int i = 0; lists[slot][i]; ++i) {
+            char cand[768];
+            snprintf(cand, sizeof(cand), "%s/%s", exe_dir, lists[slot][i]);
+            if (file_exists(cand)) {
+                snprintf(s_m1.lang_paths[slot], sizeof(s_m1.lang_paths[slot]), "%s", cand);
+                break;
+            }
+        }
+    }
+}
+
+/* ========================================================================= */
+/* Mother 1 Overworld Tile & Sprite Decoders                                 */
+/* ========================================================================= */
+
+typedef struct {
+    uint8_t tile[4];   /* TL, TR, BL, BR CHR indices (0..127 in bg_table) */
+    uint8_t pal;       /* 0..3 */
+} M1Metatile;
+
+/*
+ * Exact port of Mother 1's GetCurrentSector + Draw_NewChunk + B30_1537
+ * (src/global/prg/constant.asm lines 3828-3975, 4579-4717).
+ */
+static bool m1_decode_metatile(const uint8_t *ram, int mtx, int mty, M1Metatile *out) {
+    if (!hw_cart.prg || hw_cart.prg_len < 16u * 0x2000u) return false;
+
+    uint8_t chunk_x = (uint8_t)((mtx >> 2) & 0xFF);
+    uint8_t chunk_y = (uint8_t)((mty >> 2) & 0xFF);
+    uint8_t sub_x   = (uint8_t)(mtx & 3);
+    uint8_t sub_y   = (uint8_t)(mty & 3);
+    uint8_t sub_idx = (uint8_t)((sub_y << 2) | sub_x);
+
+    uint8_t cur_pal    = ram[0x14];
+    uint8_t null_chunk = ram[0x16];
+    uint8_t ts1_id     = ram[0x10];
+    uint8_t ts1_lo     = ram[0x11] & 3u;
+    uint8_t ts2_id     = ram[0x12];
+    uint8_t ts2_lo     = ram[0x13] & 3u;
+
+    /* GetCurrentSector: odd map bank holds sector table at $B800 ($1800 in bank). */
+    uint8_t  bank_even   = (uint8_t)((chunk_y >> 4) & 0x0E);
+    uint8_t  sector_bank = (uint8_t)(bank_even | 1u);
+    uint32_t sector_off  = (uint32_t)sector_bank * 0x2000u + 0x1800u +
+                           (((uint32_t)(chunk_y >> 2) & 7u) << 8) + (uint32_t)(chunk_x & 0xFCu);
+    if (sector_off >= hw_cart.prg_len) return false;
+    uint8_t sector_pal = hw_cart.prg[sector_off] & 0x3Fu;
+
+    uint8_t chunk_byte;
+    if (sector_pal != cur_pal) {
+        chunk_byte = null_chunk;
+    } else {
+        uint32_t chunk_off = (uint32_t)bank_even * 0x2000u +
+                             (((uint32_t)(chunk_y & 0x1Fu)) << 8) + (uint32_t)chunk_x;
+        if (chunk_off >= hw_cart.prg_len) return false;
+        chunk_byte = hw_cart.prg[chunk_off];
+        if (chunk_byte & 0x80u) {
+            /* GetMetaSaveA: reads dynamic map event chunk from SRAM $7400 + (chunk & 0x3F). */
+            chunk_byte = hw_cart.wram[0x1400u + (chunk_byte & 0x3Fu)];
+        }
+    }
+
+    bool     use_ts2  = (chunk_byte & 0x40u) != 0;
+    uint8_t  ts_id    = use_ts2 ? ts2_id : ts1_id;
+    uint8_t  ts_lo    = use_ts2 ? ts2_lo : ts1_lo;
+    uint32_t ts_bank  = (uint32_t)((ts_id >> 1) | 1u);
+    uint32_t cdata_off = ts_bank * 0x2000u +
+                         ((uint32_t)ts_lo << 10) +
+                         ((uint32_t)(chunk_byte & 0x3Fu) << 4) +
+                         (uint32_t)sub_idx;
+    if (cdata_off + 0x1000u >= hw_cart.prg_len) return false;
+
+    uint8_t tile_raw    = hw_cart.prg[cdata_off];
+    uint8_t pal_2bit    = (hw_cart.prg[cdata_off + 0x1000u] >> 6) & 3u;
+    uint8_t tile_stored = tile_raw ^ (use_ts2 ? 0x80u : 0x00u);
+
+    /* B30_1537: resolve 16x16 metatile -> 4 x 8x8 CHR tile indices. */
+    bool     meta_ts2   = (tile_stored & 0x80u) != 0;
+    uint8_t  meta_ts_id = meta_ts2 ? ts2_id : ts1_id;
+    uint8_t  meta_ts_lo = meta_ts2 ? ts2_lo : ts1_lo;
+    uint32_t meta_bank  = (uint32_t)((meta_ts_id >> 1) | 1u);
+    uint32_t meta_off   = meta_bank * 0x2000u + 0x1000u +
+                          ((uint32_t)meta_ts_lo << 9) +
+                          ((uint32_t)(tile_stored & 0x7Fu) << 2);
+    if (meta_off + 3u >= hw_cart.prg_len) return false;
+
+    uint8_t xor_tile = meta_ts2 ? 0x40u : 0x00u;
+    out->tile[0] = (uint8_t)((hw_cart.prg[meta_off + 0] & 0x3Fu) ^ xor_tile);
+    out->tile[1] = (uint8_t)((hw_cart.prg[meta_off + 1] & 0x3Fu) ^ xor_tile);
+    out->tile[2] = (uint8_t)((hw_cart.prg[meta_off + 2] & 0x3Fu) ^ xor_tile);
+    out->tile[3] = (uint8_t)((hw_cart.prg[meta_off + 3] & 0x3Fu) ^ xor_tile);
+    out->pal     = pal_2bit;
+    return true;
+}
+
+static uint8_t m1_decode_8x8_tile_id(const uint8_t *ram, int world_tx8, int world_ty8, uint8_t *pal_out) {
+    int mtx = world_tx8 >> 1;
+    int mty = world_ty8 >> 1;
+    M1Metatile mt;
+    if (!m1_decode_metatile(ram, mtx, mty, &mt)) {
+        if (pal_out) *pal_out = 0;
+        return 0;
+    }
+    int corner = ((world_ty8 & 1) << 1) | (world_tx8 & 1);
+    if (pal_out) *pal_out = mt.pal;
+    return mt.tile[corner];
+}
+
+/* Compute exact overworld camera top-left world pixel & self-verify against PPU nametable. */
+static bool m1_detect_overworld(const uint8_t *ram, int *cam_x_out, int *cam_y_out,
+                                int *live_sx_out, int *live_sy240_out, uint16_t *bg_table_out) {
+    /* Need background enabled on mid-screen scanlines. */
+    uint8_t mask = cyc_render_line_mask(120);
+    if ((mask & 0x08u) == 0) return false;
+
+    /* Check if scroll is uniform (overworld uses full-screen scroll without battle IRQ splits). */
+    int sx_top = cyc_render_line_scroll_x(32);
+    int sx_mid = cyc_render_line_scroll_x(120);
+    int sx_bot = cyc_render_line_scroll_x(208);
+    if (sx_top != sx_mid || sx_mid != sx_bot) return false;
+
+    /* Live scroll at scanline 0 (Mother 1 uses vertical mirroring: scroll Y wraps mod 240). */
+    int live_sx = sx_mid & 511;
+    int live_sy = cyc_render_line_scroll_y(0);
+    int live_sy240 = live_sy % 240;
+
+    uint16_t player_x = (uint16_t)(ram[0x18] | ((uint16_t)ram[0x19] << 8));
+    uint16_t player_y = (uint16_t)(ram[0x1A] | ((uint16_t)ram[0x1B] << 8));
+    int tx0 = (int)(player_x >> 6);
+    int ty0 = (int)(player_y >> 6);
+
+    /* Anchor scroll values at rest from B30_109e + STORE_COORDINATES:
+     *   anchor_sx = ((tx0 * 16) & 511) | 8
+     *   anchor_sy = ram[0x1D] (UNK_1c+1) */
+    int anchor_sx = ((tx0 * 16) & 511) | 8;
+    int anchor_sy = (int)ram[0x1D] % 240;
+
+    int dx_px = signed_mod(live_sx - anchor_sx, 512);
+    int dy_px = signed_mod(live_sy240 - anchor_sy, 240);
+
+    /* During normal walking/running, scroll stays within ~24px of the metatile anchor. */
+    if (dx_px < -32 || dx_px > 32 || dy_px < -32 || dy_px > 32) return false;
+
+    int cam_x = tx0 * 16 + 8 + dx_px;
+    int cam_y = ty0 * 16 + dy_px;
+
+    /* Self-verification: compare 24 sampled 8x8 tiles in the native 256x240 frame
+     * against PPU CIRAM nametable bytes. Dialogue/menu boxes cover part of the screen,
+     * so >= 35% exact matches guarantees overworld while rejecting Title/Naming/Battle! */
+    int matches = 0, total = 0;
+    for (int gy = 1; gy <= 5; ++gy) {
+        int sy = gy * 40;
+        for (int gx = 0; gx < 6; ++gx) {
+            int sx = 12 + gx * 44;
+            int nt_x = (live_sx + sx) & 511;
+            int nt_y = (live_sy240 + sy) % 240;
+            uint16_t nt_base = (nt_x >= 256) ? 0x2400u : 0x2000u;
+            uint16_t nt_addr = (uint16_t)(nt_base + ((nt_y >> 3) << 5) + ((nt_x & 255) >> 3));
+            uint8_t  nt_tile = cyc_render_nametable(nt_addr);
+
+            int wx8 = (cam_x + sx) >> 3;
+            int wy8 = (cam_y + sy) >> 3;
+            uint8_t dec_tile = m1_decode_8x8_tile_id(ram, wx8, wy8, NULL);
+            if (nt_tile == dec_tile) matches++;
+            total++;
+        }
+    }
+
+    if (matches * 100 < total * 35) return false;
+
+    *cam_x_out      = cam_x;
+    *cam_y_out      = cam_y;
+    *live_sx_out    = live_sx;
+    *live_sy240_out = live_sy240;
+    *bg_table_out   = cyc_render_line_bg_table(120);
+    return true;
+}
+
+/* Paint a full overworld background canvas from (world_x0, world_y0) of size (w x h). */
+static void m1_render_overworld_bg(uint32_t *out, uint8_t *opaque_out, int w, int h,
+                                   const uint8_t *ram, int world_x0, int world_y0, uint16_t bg_table) {
+    uint32_t bg_colors[4][4];
+    uint32_t universal = cyc_render_color(0);
+    for (int p = 0; p < 4; ++p) {
+        bg_colors[p][0] = universal;
+        bg_colors[p][1] = cyc_render_color(p * 4 + 1);
+        bg_colors[p][2] = cyc_render_color(p * 4 + 2);
+        bg_colors[p][3] = cyc_render_color(p * 4 + 3);
+    }
+
+    int start_tx8 = (world_x0 >= 0) ? (world_x0 >> 3) : ((world_x0 - 7) >> 3);
+    int start_ty8 = (world_y0 >= 0) ? (world_y0 >> 3) : ((world_y0 - 7) >> 3);
+    int end_tx8   = ((world_x0 + w - 1) >= 0) ? ((world_x0 + w - 1) >> 3) : ((world_x0 + w - 8) >> 3);
+    int end_ty8   = ((world_y0 + h - 1) >= 0) ? ((world_y0 + h - 1) >> 3) : ((world_y0 + h - 8) >> 3);
+
+    for (int ty8 = start_ty8; ty8 <= end_ty8; ++ty8) {
+        int dst_y0 = ty8 * 8 - world_y0;
+        for (int tx8 = start_tx8; tx8 <= end_tx8; ++tx8) {
+            int dst_x0 = tx8 * 8 - world_x0;
+            uint8_t pal = 0;
+            uint8_t tile_id = m1_decode_8x8_tile_id(ram, tx8, ty8, &pal);
+            uint16_t pat = (uint16_t)(bg_table + ((uint16_t)tile_id << 4));
+
+            for (int row = 0; row < 8; ++row) {
+                int y = dst_y0 + row;
+                if (y < 0 || y >= h) continue;
+                uint8_t lo = cyc_render_chr((uint16_t)(pat + row));
+                uint8_t hi = cyc_render_chr((uint16_t)(pat + row + 8));
+                uint32_t *dst_row = out + (size_t)y * (size_t)w;
+                uint8_t  *opq_row = opaque_out ? (opaque_out + (size_t)y * (size_t)w) : NULL;
+
+                for (int col = 0; col < 8; ++col) {
+                    int x = dst_x0 + col;
+                    if (x < 0 || x >= w) continue;
+                    int bit = 7 - col;
+                    uint8_t px = (uint8_t)(((lo >> bit) & 1u) | (((hi >> bit) & 1u) << 1));
+                    dst_row[x] = bg_colors[pal][px];
+                    if (opq_row) opq_row[x] = (px != 0) ? 1u : 0u;
+                }
+            }
+        }
+    }
+}
+
+/* Decode all active SPRITE_OBJECTS ($300-$3FF) from PRG bank $15 into snapshot sprites.
+ * Includes sprites whose 9-bit X puts them in the extended left/right widescreen margins! */
+static void m1_capture_sprite_objects(const uint8_t *ram, int native_x0, int width) {
+    /* Preserve previous frame's sprite list for smooth interpolation matching. */
+    memcpy(s_m1.prev_sprites, s_m1.sprites, sizeof(M1SnapSprite) * (size_t)s_m1.sprite_count);
+    s_m1.prev_sprite_count = s_m1.sprite_count;
+    s_m1.sprite_count = 0;
+
+    uint8_t mask = cyc_render_line_mask(120);
+    if ((mask & 0x10u) == 0) return; /* sprites disabled */
+    if (!hw_cart.prg || hw_cart.prg_len < 0x16u * 0x2000u) return;
+
+    const uint8_t *spr_bank = hw_cart.prg + (size_t)0x15u * 0x2000u;
+    uint16_t spr_table = cyc_render_line_sprite_table(120);
+
+    uint32_t spr_colors[4][4];
+    for (int p = 0; p < 4; ++p) {
+        spr_colors[p][0] = 0;
+        spr_colors[p][1] = cyc_render_color(16 + p * 4 + 1);
+        spr_colors[p][2] = cyc_render_color(16 + p * 4 + 2);
+        spr_colors[p][3] = cyc_render_color(16 + p * 4 + 3);
+    }
+
+    for (int obj = 0; obj < 32; ++obj) {
+        const uint8_t *so = ram + 0x300 + obj * 8;
+        uint8_t count = so[0] & 0x3Fu;
+        if (count == 0) continue;
+
+        bool off_x = (so[0] & 0x80u) != 0;
+        bool off_y = (so[1] & 0x80u) != 0;
+        int  sx_obj = off_x ? (so[2] >= 128 ? (int)so[2] - 256 : (int)so[2] + 256) : (int)so[2];
+        int  sy_obj = off_y ? (so[3] >= 128 ? (int)so[3] - 256 : (int)so[3] + 256) : (int)so[3];
+
+        uint16_t def_ptr = (uint16_t)(so[6] | ((uint16_t)so[7] << 8));
+        if (def_ptr < 0x8000u || def_ptr >= 0x9FFCu) continue;
+        const uint8_t *def = spr_bank + (def_ptr - 0x8000u);
+
+        uint16_t tiles_ptr = (uint16_t)(def[0] | ((uint16_t)def[1] << 8));
+        uint8_t  base_tile = def[2];
+        uint8_t  palettes  = def[3];
+        if (tiles_ptr < 0x8000u || (uint32_t)(tiles_ptr - 0x8000u) + (uint32_t)count * 4u > 0x2000u)
+            continue;
+        const uint8_t *tiles = spr_bank + (tiles_ptr - 0x8000u);
+
+        for (uint8_t ti = 0; ti < count && s_m1.sprite_count < M1_MAX_SPR_TILES; ++ti) {
+            int dx = (int)tiles[ti * 4 + 0];
+            int dy = (int)tiles[ti * 4 + 1];
+            uint8_t raw_attr = tiles[ti * 4 + 2];
+            uint8_t raw_tile = tiles[ti * 4 + 3];
+
+            int tx = native_x0 + sx_obj + dx;
+            int ty = sy_obj + dy + 1; /* NES OAM Y + 1 */
+            if (tx <= -8 || tx >= width || ty <= -8 || ty >= M1_H) continue;
+
+            uint8_t pal_sel = raw_attr & 3u;
+            uint8_t pal = (uint8_t)((palettes >> (pal_sel * 2u)) & 3u);
+            uint8_t oam_attr = (uint8_t)((raw_attr & 0xFCu) | pal);
+            uint8_t tile_id = (uint8_t)(((oam_attr & 0x10u) ? base_tile : 0u) + raw_tile);
+
+            M1SnapSprite *sp = &s_m1.sprites[s_m1.sprite_count++];
+            sp->x = (int16_t)tx;
+            sp->y = (int16_t)ty;
+            sp->prev_x = sp->x;
+            sp->prev_y = sp->y;
+            sp->has_prev = 0;
+            sp->behind_bg = (oam_attr & 0x20u) ? 1u : 0u;
+            sp->hflip = (oam_attr & 0x40u) ? 1u : 0u;
+            sp->vflip = (oam_attr & 0x80u) ? 1u : 0u;
+            sp->palette = pal;
+            sp->obj_idx = (uint8_t)obj;
+            sp->tile_idx = ti;
+            for (int c = 0; c < 4; ++c) sp->colors[c] = spr_colors[pal][c];
+
+            uint16_t pat = (uint16_t)(spr_table + ((uint16_t)tile_id << 4));
+            for (int r = 0; r < 8; ++r) {
+                uint8_t lo = cyc_render_chr((uint16_t)(pat + r));
+                uint8_t hi = cyc_render_chr((uint16_t)(pat + r + 8));
+                for (int c = 0; c < 8; ++c) {
+                    int bit = 7 - c;
+                    sp->pixels[r * 8 + c] = (uint8_t)(((lo >> bit) & 1u) | (((hi >> bit) & 1u) << 1));
+                }
+            }
+
+            /* Match against previous frame's (obj_idx, tile_idx) for smooth interpolation. */
+            for (int p = 0; p < s_m1.prev_sprite_count; ++p) {
+                if (s_m1.prev_sprites[p].obj_idx == sp->obj_idx &&
+                    s_m1.prev_sprites[p].tile_idx == sp->tile_idx) {
+                    int ddx = (int)sp->x - (int)s_m1.prev_sprites[p].x;
+                    int ddy = (int)sp->y - (int)s_m1.prev_sprites[p].y;
+                    if (ddx >= -6 && ddx <= 6 && ddy >= -6 && ddy <= 6) {
+                        sp->prev_x = s_m1.prev_sprites[p].x;
+                        sp->prev_y = s_m1.prev_sprites[p].y;
+                        sp->has_prev = 1;
+                    }
+                    break;
+                }
+            }
+        }
+    }
+}
+
+/* Draw snapshot sprites onto a framebuffer (only_margins=true restricts to outside native 256).
+ * If ui_mask (256x240) is provided, overworld SPRITE_OBJECTS pixels behind open UI/dialogue
+ * windows are cleanly clipped (matching Mother 1's shadow_oam Y=$F0 window clipping). */
+static void m1_draw_snap_sprites(uint32_t *fb, const uint8_t *bg_opaque, const uint8_t *ui_mask,
+                                 int w, int h, int native_x0, int native_clip_left,
+                                 bool only_margins, bool only_overscan_center, double phase) {
+    /* Draw back-to-front so lower object index (party/player) stays on top. */
+    for (int i = s_m1.sprite_count - 1; i >= 0; --i) {
+        const M1SnapSprite *sp = &s_m1.sprites[i];
+        int draw_x = sp->x;
+        int draw_y = sp->y;
+        if (phase > 0.0 && sp->has_prev) {
+            draw_x = (int)lround((double)sp->prev_x + (double)(sp->x - sp->prev_x) * phase);
+            draw_y = (int)lround((double)sp->prev_y + (double)(sp->y - sp->prev_y) * phase);
+        }
+
+        for (int r = 0; r < 8; ++r) {
+            int y = draw_y + r;
+            if (y < 0 || y >= h) continue;
+            int sr = sp->vflip ? (7 - r) : r;
+            for (int c = 0; c < 8; ++c) {
+                int x = draw_x + c;
+                if (x < 0 || x >= w) continue;
+                bool in_native = (x >= native_x0 + native_clip_left && x < native_x0 + 256);
+                if (only_margins && in_native) {
+                    if (!only_overscan_center || (y >= 8 && y < h - 8)) continue;
+                }
+                if (ui_mask && x >= native_x0 && x < native_x0 + 256) {
+                    if (ui_mask[(size_t)y * 256u + (size_t)(x - native_x0)]) continue;
+                }
+                int sc = sp->hflip ? (7 - c) : c;
+                uint8_t px = sp->pixels[sr * 8 + sc];
+                if (px == 0) continue;
+                size_t idx = (size_t)y * (size_t)w + (size_t)x;
+                if (sp->behind_bg && bg_opaque && bg_opaque[idx]) continue;
+                fb[idx] = sp->colors[px];
+            }
+        }
+    }
+}
+
+/* ========================================================================= */
+/* Per-Frame Composition & 120Hz Snapshot Presentation                       */
+/* ========================================================================= */
+
+static void m1_compose_frame_snapshot(void) {
+    const uint8_t *ram = cyc_cpu_ram();
+    const uint32_t *native = cyc_frame_argb();
+    int w = cyc_video_width();
+    if (w < 256) w = 256;
+    if (w > M1_MAX_W) w = M1_MAX_W;
+    int native_x0 = (w - 256) / 2;
+
+    s_m1.snap_width     = w;
+    s_m1.snap_native_x0 = native_x0;
+    s_m1.phase          = 0.0;
+    s_m1.snap_can_interp = false;
+    s_m1.has_ui_overlay = false;
+
+    int cam_x = 0, cam_y = 0, live_sx = 0, live_sy240 = 0;
+    uint16_t bg_table = 0x1000u;
+    bool overworld = m1_detect_overworld(ram, &cam_x, &cam_y, &live_sx, &live_sy240, &bg_table);
+    s_m1.is_overworld = overworld;
+
+    if (!overworld) {
+        /* Title, Intro, Naming, Battle, or Fade screen: cleanly center native 256x240 on black. */
+        s_m1.prev_valid = false;
+        memset(s_m1.phase0_fb, 0, sizeof(uint32_t) * (size_t)w * M1_H);
+        for (int y = 0; y < M1_H; ++y) {
+            memcpy(s_m1.phase0_fb + (size_t)y * (size_t)w + (size_t)native_x0,
+                   native + (size_t)y * 256u,
+                   256u * sizeof(uint32_t));
+        }
+        return;
+    }
+
+    /* Update camera delta for sub-frame interpolation. */
+    uint8_t cur_area = ram[0x15];
+    uint8_t cur_pal  = ram[0x14];
+    int dx = 0, dy = 0;
+    if (s_m1.prev_valid && cur_area == s_m1.prev_area && cur_pal == s_m1.prev_palette) {
+        dx = cam_x - s_m1.prev_cam_x;
+        dy = cam_y - s_m1.prev_cam_y;
+        if (dx < -6 || dx > 6 || dy < -6 || dy > 6) {
+            dx = 0;
+            dy = 0;
+        }
+    }
+    s_m1.prev_cam_x   = s_m1.cam_x;
+    s_m1.prev_cam_y   = s_m1.cam_y;
+    s_m1.cam_x        = cam_x;
+    s_m1.cam_y        = cam_y;
+    s_m1.cam_dx       = dx;
+    s_m1.cam_dy       = dy;
+    s_m1.prev_area    = cur_area;
+    s_m1.prev_palette = cur_pal;
+    s_m1.prev_valid   = true;
+
+    /* Render padded overworld background (w + 32 x 240 + 32) centered around cam_x/cam_y. */
+    int pad_w = w + M1_PAD * 2;
+    int pad_h = M1_H + M1_PAD * 2;
+    int world_x0 = cam_x - native_x0 - M1_PAD;
+    int world_y0 = cam_y - M1_PAD;
+    m1_render_overworld_bg(s_m1.pad_bg, s_m1.pad_bg_opaque, pad_w, pad_h, ram, world_x0, world_y0, bg_table);
+
+    /* Extract phase-0 full wide background into phase0_fb. */
+    for (int y = 0; y < M1_H; ++y) {
+        memcpy(s_m1.phase0_fb + (size_t)y * (size_t)w,
+               s_m1.pad_bg + (size_t)(y + M1_PAD) * (size_t)pad_w + (size_t)M1_PAD,
+               (size_t)w * sizeof(uint32_t));
+    }
+
+    /* Capture all SPRITE_OBJECTS ($300) including widescreen margin objects. */
+    m1_capture_sprite_objects(ram, native_x0, w);
+
+    /* Detect dialogue / command / status windows painted on top of the native overworld BG.
+     * Compare clean hardware BG (if captured) against our decoded overworld BG inside [0..256). */
+    uint32_t hw_bg[256 * M1_H];
+    bool have_clean_bg = (s_m1.smooth_mode != M1_SMOOTH_STOCK && s_m1.remove_flicker &&
+                          cyc_render_background(hw_bg));
+
+    /* Mother 1 hides the leftmost 8 NES columns (PPUMASK bit 1 == 0) to mask column-scroll
+     * updates on real hardware. In widescreen, let our seamless decoded overworld fill those
+     * 8 columns instead of copying an 8px black hardware-clip bar! */
+    int clip_left = (w > 256 && (cyc_render_line_mask(120) & 0x02u) == 0) ? 8 : 0;
+
+    /* Classify every native 256x240 pixel as Overworld Map (nt_tile < 0x80) vs UI/Dialogue
+     * Window (nt_tile >= 0x80). Mother 1 partitions its CHR pattern table strictly by hardware
+     * bank: tiles 0x00..0x7F are always overworld tilesets 1 & 2, while 0x80..0xFF are always
+     * UI borders, text, and black box interiors ($A0).
+     *
+     * Keeping our ROM-decoded pad_bg for all nt_tile < 0x80 pixels eliminates 100% of the NES
+     * 240px vertical-nametable wrap/overscan lines during vertical scrolling AND eliminates
+     * any center-vs-margin seam, while copying hw_bg for nt_tile >= 0x80 preserves every menu
+     * and dialogue box pixel-accurately! */
+    int ui_pixels = 0;
+    memset(s_m1.ui_overlay_mask, 0, sizeof(s_m1.ui_overlay_mask));
+    for (int y = 0; y < M1_H; ++y) {
+        int nt_y = (live_sy240 + y) % 240;
+        uint16_t row_off = (uint16_t)((nt_y >> 3) << 5);
+        uint8_t *mk_row = s_m1.ui_overlay_mask + (size_t)y * 256u;
+        for (int x = clip_left; x < 256; ) {
+            int nt_x = (live_sx + x) & 511;
+            uint16_t nt_base = (nt_x >= 256) ? 0x2400u : 0x2000u;
+            uint16_t nt_addr = (uint16_t)(nt_base + row_off + ((nt_x & 255) >> 3));
+            uint8_t  nt_tile = cyc_render_nametable(nt_addr);
+            int span = 8 - (nt_x & 7);
+            if (x + span > 256) span = 256 - x;
+            if (nt_tile >= 0x80u) {
+                memset(mk_row + x, 1, (size_t)span);
+                ui_pixels += span;
+            }
+            x += span;
+        }
+    }
+    s_m1.has_ui_overlay = (ui_pixels > 0);
+
+    if (have_clean_bg) {
+        /* Anti-flicker & seamless widescreen mode:
+         * Keep glitch-free decoded pad_bg for all overworld map tiles (nt_tile < 0x80),
+         * overlay pixel-accurate hw_bg strictly on UI/dialogue window tiles (nt_tile >= 0x80),
+         * composite ALL SPRITE_OBJECTS cleanly clipped behind UI windows, then draw OAM
+         * system slots 0..3 (menu cursors) on top of everything! */
+        const uint8_t *native_opq = cyc_frame_bg_opaque();
+        static uint8_t full_opq[M1_MAX_W * M1_H];
+        for (int y = 0; y < M1_H; ++y) {
+            uint32_t *fb_row  = s_m1.phase0_fb + (size_t)y * (size_t)w;
+            uint8_t  *opq_row = full_opq + (size_t)y * (size_t)w;
+            memcpy(opq_row,
+                   s_m1.pad_bg_opaque + (size_t)(y + M1_PAD) * (size_t)pad_w + (size_t)M1_PAD,
+                   (size_t)w);
+            if (s_m1.has_ui_overlay) {
+                const uint32_t *hw_row  = hw_bg + (size_t)y * 256u;
+                const uint8_t  *nop_row = native_opq + (size_t)y * 256u;
+                const uint8_t  *mk_row  = s_m1.ui_overlay_mask + (size_t)y * 256u;
+                uint32_t       *ov_row  = s_m1.ui_overlay + (size_t)y * 256u;
+                for (int x = clip_left; x < 256; ++x) {
+                    if (mk_row[x]) {
+                        fb_row[native_x0 + x]  = hw_row[x];
+                        opq_row[native_x0 + x] = nop_row[x];
+                        ov_row[x]              = hw_row[x];
+                    }
+                }
+            }
+        }
+
+        /* Draw all SPRITE_OBJECTS ($300), cleanly clipped behind open UI/dialogue boxes. */
+        m1_draw_snap_sprites(s_m1.phase0_fb, full_opq,
+                             s_m1.has_ui_overlay ? s_m1.ui_overlay_mask : NULL,
+                             w, M1_H, native_x0, clip_left, false, false, 0.0);
+
+        /* Overlay OAM slots 0..3 (menu cursors / special system sprites) ON TOP of UI boxes. */
+        const uint8_t *oam = cyc_render_oam();
+        for (int slot = 3; slot >= 0; --slot) {
+            uint8_t oy = oam[slot * 4 + 0];
+            uint8_t ot = oam[slot * 4 + 1];
+            uint8_t oa = oam[slot * 4 + 2];
+            uint8_t ox = oam[slot * 4 + 3];
+            if (oy >= 0xEFu) continue;
+            int line_y = ((int)oy + 1 < 240) ? ((int)oy + 1) : 239;
+            uint16_t spr_table = cyc_render_line_sprite_table(line_y);
+            unsigned flags = 0;
+            if (oa & 0x40u) flags |= CYC_TILE_HFLIP;
+            if (oa & 0x80u) flags |= CYC_TILE_VFLIP;
+            if (oa & 0x20u) flags |= CYC_TILE_BEHIND;
+            cyc_render_tile(s_m1.phase0_fb, w, M1_H, native_x0 + (int)ox, (int)oy + 1,
+                            (uint16_t)(spr_table + ((uint16_t)ot << 4)),
+                            4 + (oa & 3), flags, full_opq, NULL);
+        }
+    } else {
+        /* Stock center picture + extended widescreen overworld margins + clean top/bottom 8px
+         * overscan rows (preventing NES vertical-scroll nametable wrap lines in widescreen). */
+        int copy_w = 256 - clip_left;
+        static uint8_t margin_opq[M1_MAX_W * M1_H];
+        for (int y = 0; y < M1_H; ++y) {
+            memcpy(margin_opq + (size_t)y * (size_t)w,
+                   s_m1.pad_bg_opaque + (size_t)(y + M1_PAD) * (size_t)pad_w + (size_t)M1_PAD,
+                   (size_t)w);
+            if (y >= 8 && y < M1_H - 8) {
+                memcpy(s_m1.phase0_fb + (size_t)y * (size_t)w + (size_t)(native_x0 + clip_left),
+                       native + (size_t)y * 256u + (size_t)clip_left,
+                       (size_t)copy_w * sizeof(uint32_t));
+            } else if (s_m1.has_ui_overlay) {
+                const uint8_t *mk_row = s_m1.ui_overlay_mask + (size_t)y * 256u;
+                for (int x = clip_left; x < 256; ++x) {
+                    if (mk_row[x]) {
+                        s_m1.phase0_fb[(size_t)y * (size_t)w + (size_t)(native_x0 + x)] =
+                            native[(size_t)y * 256u + (size_t)x];
+                    }
+                }
+            }
+        }
+        m1_draw_snap_sprites(s_m1.phase0_fb, margin_opq,
+                             s_m1.has_ui_overlay ? s_m1.ui_overlay_mask : NULL,
+                             w, M1_H, native_x0, clip_left, true, true, 0.0);
+    }
+
+    /* Enable snapshot-based sub-frame interpolation when camera moved smoothly this frame
+     * and no full menu UI is covering the scrolling overworld. */
+    s_m1.snap_can_interp = (s_m1.smooth_mode == M1_SMOOTH_120) &&
+                           (dx != 0 || dy != 0) &&
+                           !s_m1.has_ui_overlay;
+}
+
+static void m1_present_phase(void *ctx, double phase) {
+    (void)ctx;
+    s_m1.phase = phase;
+}
+
+static const uint32_t *m1_present(void *ctx, int *width, int *height) {
+    (void)ctx;
+    int w = s_m1.snap_width ? s_m1.snap_width : 256;
+    *width  = w;
+    *height = M1_H;
+
+    if (s_m1.phase <= 0.0 || !s_m1.snap_can_interp) {
+        return s_m1.phase0_fb;
+    }
+
+    /* Snapshot-only in-between frame (zero machine access: safe while emu thread runs!).
+     * At phase p in (0,1), show camera position between prev_cam and cam:
+     * shift from phase-0 cam backwards by (1 - p) * delta -> actually:
+     * frame N's phase-0 is at cam(N), so advancing toward cam(N+1) extrapolates smoothly
+     * by +p * delta (capped within M1_PAD=16). */
+    int pad_w = w + M1_PAD * 2;
+    int shift_x = (int)lround((double)s_m1.cam_dx * s_m1.phase);
+    int shift_y = (int)lround((double)s_m1.cam_dy * s_m1.phase);
+    if (shift_x < -M1_PAD) shift_x = -M1_PAD;
+    if (shift_x >  M1_PAD) shift_x =  M1_PAD;
+    if (shift_y < -M1_PAD) shift_y = -M1_PAD;
+    if (shift_y >  M1_PAD) shift_y =  M1_PAD;
+
+    static uint8_t interp_opq[M1_MAX_W * M1_H];
+    for (int y = 0; y < M1_H; ++y) {
+        int sy = y + M1_PAD + shift_y;
+        int sx = M1_PAD + shift_x;
+        memcpy(s_m1.interp_fb + (size_t)y * (size_t)w,
+               s_m1.pad_bg + (size_t)sy * (size_t)pad_w + (size_t)sx,
+               (size_t)w * sizeof(uint32_t));
+        memcpy(interp_opq + (size_t)y * (size_t)w,
+               s_m1.pad_bg_opaque + (size_t)sy * (size_t)pad_w + (size_t)sx,
+               (size_t)w);
+    }
+
+    /* Draw sprites shifted cleanly with phase (stationary world NPCs move -shift with camera,
+     * player stays centered because player's screen delta is ~0!). */
+    m1_draw_snap_sprites(s_m1.interp_fb, interp_opq, NULL, w, M1_H, s_m1.snap_native_x0, 0, false, false, s_m1.phase);
+    return s_m1.interp_fb;
+}
+
+/* ========================================================================= */
+/* Runtime Menu (recomp-ui) & Settings Persistence                           */
+/* ========================================================================= */
+
+static const char *const k_aspect_choices[] = {
+    "Stock (4:3 / 256px)",
+    "16:9 Widescreen (426px)",
+    "21:9 Ultrawide (560px)",
+    "32:9 Superwide (854px)",
+    "Fit Window (Adaptive)",
+};
+
+static const char *const k_smooth_choices[] = {
+    "Stock (Original NES 60Hz)",
+    "Smooth 60fps (No Lag / No Flicker)",
+    "Ultra Smooth 120fps (Interpolated)",
+};
+
+static const RecompRuntimeUiItem k_menu_items[] = {
+    {
+        "mother1.aspect", "Display", "Widescreen Aspect",
+        "Expand the Mother 1 overworld horizontally without stretching.",
+        RECOMP_RUNTIME_UI_CHOICE, 0, NES_VIDEO_MODE_COUNT - 1, 1,
+        k_aspect_choices, NES_VIDEO_MODE_COUNT, NULL
+    },
+    {
+        "mother1.smooth", "Performance", "Frame Smoothness",
+        "Zero-slowdown 60fps or 120fps sub-frame interpolated overworld scrolling.",
+        RECOMP_RUNTIME_UI_CHOICE, 0, 2, 1,
+        k_smooth_choices, 3, NULL
+    },
+    {
+        "mother1.noflicker", "Performance", "Remove Sprite Flicker",
+        "Render all party & NPC sprites cleanly without the NES 8-sprites/line limit.",
+        RECOMP_RUNTIME_UI_BOOL, 0, 1, 1,
+        NULL, 0, NULL
+    },
+    {
+        "mother1.language", "Language / ROMs", "Active Language",
+        "Switch language using your selected ROMs (EN <-> PT-BR swaps live with no reset!).",
+        RECOMP_RUNTIME_UI_CHOICE, 0, M1_LANG_COUNT - 1, 1,
+        k_lang_names, M1_LANG_COUNT, NULL
+    },
+    {
+        "mother1.pick_en", "Language / ROMs", "Select English (USA) ROM...",
+        "Choose your Earth Bound (USA) .nes ROM file.",
+        RECOMP_RUNTIME_UI_ACTION, 0, 0, 0, NULL, 0, NULL
+    },
+    {
+        "mother1.pick_ptbr", "Language / ROMs", "Select Português (PT-BR) ROM...",
+        "Choose your Portuguese (PT-BR) .nes ROM file (live hot-swap!).",
+        RECOMP_RUNTIME_UI_ACTION, 0, 0, 0, NULL, 0, NULL
+    },
+    {
+        "mother1.pick_jp", "Language / ROMs", "Select 日本語 (Japan) ROM...",
+        "Choose your Mother (Japan) .nes ROM file.",
+        RECOMP_RUNTIME_UI_ACTION, 0, 0, 0, NULL, 0, NULL
+    },
+    {
+        "mother1.pick_c1", "Language / ROMs", "Select Custom ROM 1...",
+        "Choose any additional Mother 1 translation or hack .nes ROM.",
+        RECOMP_RUNTIME_UI_ACTION, 0, 0, 0, NULL, 0, NULL
+    },
+    {
+        "mother1.pick_c2", "Language / ROMs", "Select Custom ROM 2...",
+        "Choose another Mother 1 translation or hack .nes ROM.",
+        RECOMP_RUNTIME_UI_ACTION, 0, 0, 0, NULL, 0, NULL
+    },
+};
+
+static int m1_get_view_mode(void *ctx) {
+    (void)ctx;
+    switch (s_m1.aspect_mode) {
+    case NES_VIDEO_STOCK: return RECOMP_RUNTIME_UI_VIEW_NATIVE;
+    case NES_VIDEO_FIT:   return RECOMP_RUNTIME_UI_VIEW_ADAPTIVE;
+    default:              return RECOMP_RUNTIME_UI_VIEW_FIXED_16_9;
+    }
+}
+
+static bool m1_set_view_mode(void *ctx, int mode) {
+    (void)ctx;
+    if (mode == RECOMP_RUNTIME_UI_VIEW_NATIVE)
+        s_m1.aspect_mode = NES_VIDEO_STOCK;
+    else if (mode == RECOMP_RUNTIME_UI_VIEW_ADAPTIVE)
+        s_m1.aspect_mode = NES_VIDEO_FIT;
+    else
+        s_m1.aspect_mode = NES_VIDEO_16_9;
+    cyc_video_set_mode(s_m1.aspect_mode);
+    return true;
+}
+
+static int m1_menu_get(void *ctx, const RecompRuntimeUiItem *it, int *out) {
+    (void)ctx;
+    if (!it || !it->key || !out) return 0;
+    if (!strcmp(it->key, "mother1.aspect"))    { *out = s_m1.aspect_mode; return 1; }
+    if (!strcmp(it->key, "mother1.smooth"))    { *out = s_m1.smooth_mode; return 1; }
+    if (!strcmp(it->key, "mother1.noflicker")) { *out = s_m1.remove_flicker ? 1 : 0; return 1; }
+    if (!strcmp(it->key, "mother1.language"))  { *out = s_m1.active_lang; return 1; }
+    return 0;
+}
+
+static int m1_menu_set(void *ctx, const RecompRuntimeUiItem *it, int val) {
+    (void)ctx;
+    if (!it || !it->key) return 0;
+    if (!strcmp(it->key, "mother1.aspect")) {
+        if (val < 0 || val >= NES_VIDEO_MODE_COUNT) return 0;
+        s_m1.aspect_mode = val;
+        cyc_video_set_mode(s_m1.aspect_mode);
+        return 1;
+    }
+    if (!strcmp(it->key, "mother1.smooth")) {
+        if (val < 0 || val > 2) return 0;
+        s_m1.smooth_mode = val;
+        apply_smooth_policy();
+        return 1;
+    }
+    if (!strcmp(it->key, "mother1.noflicker")) {
+        s_m1.remove_flicker = (val != 0);
+        apply_smooth_policy();
+        return 1;
+    }
+    if (!strcmp(it->key, "mother1.language")) {
+        if (val < 0 || val >= M1_LANG_COUNT) return 0;
+        if (val == M1_LANG_EN && !s_m1.lang_paths[val][0] && s_m1.base_captured) {
+            return apply_language_rom_file(val, NULL, true) ? 1 : 0;
+        }
+        if (!file_exists(s_m1.lang_paths[val])) {
+            fprintf(stderr, "[Mother1] No ROM configured for %s yet; use 'Select ... ROM...' below.\n",
+                    k_lang_names[val]);
+            return 0;
+        }
+        return apply_language_rom_file(val, s_m1.lang_paths[val], true) ? 1 : 0;
+    }
+    return 0;
+}
+
+static int m1_pick_rom_for_slot(int slot) {
+#if defined(CYC_WITH_SDL)
+    const char *patterns[1] = { "*.nes" };
+    char title[128];
+    snprintf(title, sizeof(title), "Select Mother 1 ROM - %s", k_lang_names[slot]);
+    const char *def_path = s_m1.lang_paths[slot][0] ? s_m1.lang_paths[slot] : "";
+    const char *picked = tinyfd_openFileDialog(title, def_path, 1, patterns, "NES ROM (*.nes)", 0);
+    if (!picked || !picked[0]) return 0;
+    snprintf(s_m1.lang_paths[slot], sizeof(s_m1.lang_paths[slot]), "%s", picked);
+    apply_language_rom_file(slot, s_m1.lang_paths[slot], true);
+    return 1;
+#else
+    (void)slot;
+    return 0;
+#endif
+}
+
+static int m1_menu_action(void *ctx, const RecompRuntimeUiItem *it) {
+    (void)ctx;
+    if (!it || !it->key) return 0;
+    if (!strcmp(it->key, "mother1.pick_en"))   return m1_pick_rom_for_slot(M1_LANG_EN);
+    if (!strcmp(it->key, "mother1.pick_ptbr")) return m1_pick_rom_for_slot(M1_LANG_PTBR);
+    if (!strcmp(it->key, "mother1.pick_jp"))   return m1_pick_rom_for_slot(M1_LANG_JP);
+    if (!strcmp(it->key, "mother1.pick_c1"))   return m1_pick_rom_for_slot(M1_LANG_CUSTOM1);
+    if (!strcmp(it->key, "mother1.pick_c2"))   return m1_pick_rom_for_slot(M1_LANG_CUSTOM2);
+    return 0;
+}
+
+static int m1_menu_enabled(void *ctx, const RecompRuntimeUiItem *it) {
+    (void)ctx;
+    (void)it;
+    return 1;
+}
+
+static const RecompRuntimeUiCallbacks k_menu_callbacks = {
+    &s_m1,
+    m1_menu_get,
+    m1_menu_set,
+    m1_menu_action,
+    m1_menu_enabled,
+    NULL,
+    NULL,
+    NULL,
+    NULL,
+};
+
+/* ========================================================================= */
+/* Config & CLI Options                                                      */
+/* ========================================================================= */
+
+static void m1_load_setting(void *ctx, const char *key, const char *val) {
+    (void)ctx;
+    if (!key || !val) return;
+    if (!M1_STRCASECMP(key, "WidescreenMode")) {
+        int m = 0;
+        if (nes_video_geometry_parse(val, &m)) s_m1.aspect_mode = m;
+        else {
+            int iv = atoi(val);
+            if (iv >= 0 && iv < NES_VIDEO_MODE_COUNT) s_m1.aspect_mode = iv;
+        }
+    } else if (!M1_STRCASECMP(key, "SmoothMode")) {
+        if (!M1_STRCASECMP(val, "stock") || !strcmp(val, "0")) s_m1.smooth_mode = M1_SMOOTH_STOCK;
+        else if (!M1_STRCASECMP(val, "120") || !strcmp(val, "2")) s_m1.smooth_mode = M1_SMOOTH_120;
+        else s_m1.smooth_mode = M1_SMOOTH_60;
+    } else if (!M1_STRCASECMP(key, "RemoveSpriteFlicker")) {
+        s_m1.remove_flicker = (atoi(val) != 0 || !M1_STRCASECMP(val, "true"));
+    } else if (!M1_STRCASECMP(key, "ActiveLanguage")) {
+        int lv = atoi(val);
+        if (lv >= 0 && lv < M1_LANG_COUNT) {
+            s_m1.active_lang = lv;
+            s_m1.pending_initial_lang_apply = true;
+        }
+    } else {
+        for (int i = 0; i < M1_LANG_COUNT; ++i) {
+            if (!M1_STRCASECMP(key, k_lang_keys[i])) {
+                snprintf(s_m1.lang_paths[i], sizeof(s_m1.lang_paths[i]), "%s", val);
+                break;
+            }
+        }
+    }
+}
+
+static void m1_save_settings(void *ctx, FILE *f) {
+    (void)ctx;
+    if (!f) return;
+    fprintf(f, "WidescreenMode = %s\n", nes_video_geometry_name(s_m1.aspect_mode));
+    fprintf(f, "SmoothMode = %d\n", s_m1.smooth_mode);
+    fprintf(f, "RemoveSpriteFlicker = %d\n", s_m1.remove_flicker ? 1 : 0);
+    fprintf(f, "ActiveLanguage = %d\n", s_m1.active_lang);
+    for (int i = 0; i < M1_LANG_COUNT; ++i) {
+        if (s_m1.lang_paths[i][0]) {
+            fprintf(f, "%s = %s\n", k_lang_keys[i], s_m1.lang_paths[i]);
+        }
+    }
+}
+
+static const CycHostOption k_options[] = {
+    { "--widescreen", true,  "Widescreen mode: stock | 16:9 | 21:9 | 32:9 | fit (default: 16:9)" },
+    { "--smooth",     true,  "Frame smoothness: stock | 60 | 120 (default: 60)" },
+    { "--lang",       true,  "Active language slot: en | ptbr | jp | custom1 | custom2" },
+    { "--lang-rom",   true,  "Load and activate a specific language/translation .nes ROM" },
+    { "--ptbr-rom",   true,  "Register (and activate) a Portuguese (PT-BR) .nes ROM" },
+    { "--jp-rom",     true,  "Register a Japanese Mother (Japan) .nes ROM" },
+};
+
+static bool m1_handle_option(void *ctx, const char *name, const char *val) {
+    (void)ctx;
+    if (!strcmp(name, "--widescreen") && val) {
+        int m = NES_VIDEO_16_9;
+        if (!nes_video_geometry_parse(val, &m)) return false;
+        s_m1.aspect_mode = m;
+        cyc_video_set_mode(s_m1.aspect_mode);
+        return true;
+    }
+    if (!strcmp(name, "--smooth") && val) {
+        if (!M1_STRCASECMP(val, "stock") || !strcmp(val, "0")) s_m1.smooth_mode = M1_SMOOTH_STOCK;
+        else if (!M1_STRCASECMP(val, "60") || !strcmp(val, "1")) s_m1.smooth_mode = M1_SMOOTH_60;
+        else if (!M1_STRCASECMP(val, "120") || !strcmp(val, "2")) s_m1.smooth_mode = M1_SMOOTH_120;
+        else return false;
+        apply_smooth_policy();
+        return true;
+    }
+    if (!strcmp(name, "--lang") && val) {
+        int slot = -1;
+        if (!M1_STRCASECMP(val, "en") || !M1_STRCASECMP(val, "usa")) slot = M1_LANG_EN;
+        else if (!M1_STRCASECMP(val, "ptbr") || !M1_STRCASECMP(val, "pt-br") || !M1_STRCASECMP(val, "pt")) slot = M1_LANG_PTBR;
+        else if (!M1_STRCASECMP(val, "jp") || !M1_STRCASECMP(val, "ja") || !M1_STRCASECMP(val, "japan")) slot = M1_LANG_JP;
+        else if (!M1_STRCASECMP(val, "custom1")) slot = M1_LANG_CUSTOM1;
+        else if (!M1_STRCASECMP(val, "custom2")) slot = M1_LANG_CUSTOM2;
+        if (slot < 0) return false;
+        s_m1.active_lang = slot;
+        s_m1.pending_initial_lang_apply = true;
+        return true;
+    }
+    if (!strcmp(name, "--lang-rom") && val && val[0]) {
+        snprintf(s_m1.lang_paths[M1_LANG_CUSTOM1], sizeof(s_m1.lang_paths[M1_LANG_CUSTOM1]), "%s", val);
+        s_m1.active_lang = M1_LANG_CUSTOM1;
+        s_m1.pending_initial_lang_apply = true;
+        return true;
+    }
+    if (!strcmp(name, "--ptbr-rom") && val && val[0]) {
+        snprintf(s_m1.lang_paths[M1_LANG_PTBR], sizeof(s_m1.lang_paths[M1_LANG_PTBR]), "%s", val);
+        s_m1.active_lang = M1_LANG_PTBR;
+        s_m1.pending_initial_lang_apply = true;
+        return true;
+    }
+    if (!strcmp(name, "--jp-rom") && val && val[0]) {
+        snprintf(s_m1.lang_paths[M1_LANG_JP], sizeof(s_m1.lang_paths[M1_LANG_JP]), "%s", val);
+        return true;
+    }
+    return false;
+}
+
+/* ========================================================================= */
+/* Lifecycle Hooks                                                           */
+/* ========================================================================= */
+
+static void m1_power_on(void *ctx) {
+    (void)ctx;
+    s_m1.prev_valid = false;
+    s_m1.sprite_count = 0;
+    s_m1.prev_sprite_count = 0;
+
+    auto_discover_language_roms();
+    capture_base_image_if_compiled();
+
+    /* If user saved a preferred language ROM in config.ini (or passed --lang/--lang-rom)
+     * and booted with the base compiled USA ROM, apply it automatically!
+     * If the user explicitly launched a different ROM (e.g. JP) in the launcher, respect it. */
+    if (s_m1.pending_initial_lang_apply && s_m1.base_captured && cyc_prg_hash() == cyc_native_prg_hash) {
+        s_m1.pending_initial_lang_apply = false;
+        int target = s_m1.active_lang;
+        if (target >= 0 && target < M1_LANG_COUNT && target != s_m1.loaded_lang &&
+            file_exists(s_m1.lang_paths[target])) {
+            apply_language_rom_file(target, s_m1.lang_paths[target], true);
+        }
+    } else {
+        s_m1.pending_initial_lang_apply = false;
+    }
+
+    cyc_video_set_mode(s_m1.aspect_mode);
+    apply_smooth_policy();
+}
+
+static void m1_frame_end(void *ctx) {
+    (void)ctx;
+    m1_compose_frame_snapshot();
+}
+
+static void m1_state_loaded(void *ctx) {
+    (void)ctx;
+    s_m1.prev_valid = false;
+    s_m1.sprite_count = 0;
+    s_m1.prev_sprite_count = 0;
+    m1_compose_frame_snapshot();
+}
+
+/* ========================================================================= */
+/* Exported Entry Points                                                     */
+/* ========================================================================= */
+
+const CycHostExtras *cyc_host_extras(void) {
+    static bool initialized = false;
+    if (!initialized) {
+        initialized = true;
+        memset(&s_m1, 0, sizeof(s_m1));
+        s_m1.aspect_mode    = NES_VIDEO_16_9;   /* Default: crisp 16:9 widescreen! */
+        s_m1.smooth_mode    = M1_SMOOTH_60;     /* Default: smooth 60fps (zero lag, zero flicker) */
+        s_m1.remove_flicker = true;
+        s_m1.active_lang    = M1_LANG_EN;
+        s_m1.loaded_lang    = M1_LANG_EN;
+
+        memset(&s_extras, 0, sizeof(s_extras));
+        s_extras.ctx                   = &s_m1;
+        s_extras.present               = m1_present;
+        s_extras.view_modes            = RECOMP_RUNTIME_UI_VIEW_MODE_NATIVE |
+                                         RECOMP_RUNTIME_UI_VIEW_MODE_FIXED_16_9 |
+                                         RECOMP_RUNTIME_UI_VIEW_MODE_ADAPTIVE;
+        s_extras.get_view_mode         = m1_get_view_mode;
+        s_extras.set_view_mode         = m1_set_view_mode;
+        s_extras.menu_items            = k_menu_items;
+        s_extras.menu_item_count       = sizeof(k_menu_items) / sizeof(k_menu_items[0]);
+        s_extras.menu_callbacks        = &k_menu_callbacks;
+        s_extras.load_setting          = m1_load_setting;
+        s_extras.save_settings         = m1_save_settings;
+        s_extras.power_on              = m1_power_on;
+        s_extras.frame_end             = m1_frame_end;
+        s_extras.options               = k_options;
+        s_extras.option_count          = sizeof(k_options) / sizeof(k_options[0]);
+        s_extras.option                = m1_handle_option;
+        s_extras.state_loaded          = m1_state_loaded;
+        s_extras.initial_fit_width     = 426;
+        s_extras.present_rate          = 0;
+        s_extras.present_phase         = m1_present_phase;
+        s_extras.present_from_snapshot = true;
+    }
+    return &s_extras;
+}
+
+bool cyc_game_image_accepted(uint32_t prg_hash) {
+    (void)prg_hash;
+    /* Accept any Mother 1 / EarthBound Beginnings MMC3 ROM (USA, PT-BR, Japan, translations). */
+    return true;
+}

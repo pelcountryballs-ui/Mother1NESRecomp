@@ -1,0 +1,56 @@
+﻿diff --git a/runner/cyc/cyc_host.c b/runner/cyc/cyc_host.c
+index 13a3039..e0acc14 100644
+--- a/runner/cyc/cyc_host.c
++++ b/runner/cyc/cyc_host.c
+@@ -1075,6 +1075,17 @@ bool cyc_host_saves_enabled(void) { return s_saves_enabled; }
+  * Acceptance is not a claim that the bytes agree: NESRECOMP_NATIVE_PRG_GUARDS
+  * still checks every compiled byte, so a differing region falls back to the
+  * interpreter instead of running stale native code. */
++#if defined(_MSC_VER)
++static bool cyc_game_image_accepted_default(uint32_t prg_hash) {
++    (void)prg_hash;
++    return false;
++}
++#if defined(_M_IX86)
++#pragma comment(linker, "/alternatename:_cyc_game_image_accepted=_cyc_game_image_accepted_default")
++#else
++#pragma comment(linker, "/alternatename:cyc_game_image_accepted=cyc_game_image_accepted_default")
++#endif
++#else
+ #if defined(__GNUC__)
+ __attribute__((weak))
+ #endif
+@@ -1082,6 +1093,7 @@ bool cyc_game_image_accepted(uint32_t prg_hash) {
+     (void)prg_hash;
+     return false;
+ }
++#endif
+ 
+ #ifdef CYC_ORACLE
+ int main(int argc, char **argv) {
+diff --git a/runner/cyc/cyc_session.c b/runner/cyc/cyc_session.c
+index e9c6020..f9334d0 100644
+--- a/runner/cyc/cyc_session.c
++++ b/runner/cyc/cyc_session.c
+@@ -56,11 +56,17 @@ bool cyc_session_take_option(int argc, char **argv, int *i, bool *bad)
+     if (!x || !x->options) return false;
+     for (size_t k = 0; k < x->option_count; ++k) {
+         const CycHostOption *o = &x->options[k];
+-        if (strcmp(argv[*i], o->name)) continue;
++        const size_t nlen = strlen(o->name);
+         const char *value = NULL;
+-        if (o->takes_value) {
+-            if (*i + 1 >= argc) { *bad = true; return true; }
+-            value = argv[++*i];
++        if (!strcmp(argv[*i], o->name)) {
++            if (o->takes_value) {
++                if (*i + 1 >= argc) { *bad = true; return true; }
++                value = argv[++*i];
++            }
++        } else if (o->takes_value && !strncmp(argv[*i], o->name, nlen) && argv[*i][nlen] == '=') {
++            value = argv[*i] + nlen + 1;
++        } else {
++            continue;
+         }
+         Taken *grown = (Taken *)realloc(s_taken, sizeof(Taken) * (s_taken_n + 1));
+         if (!grown) { *bad = true; return true; }

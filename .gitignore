@@ -12,6 +12,7 @@
 *.bin
 *.sav
 *.zip
+config.ini
 debug.ini
 
 # Recompiler and bring-up artifacts

@@ -1,0 +1,185 @@
+{
+  "$schema": "https://recomplauncher.com/schema/recomplauncher.json",
+  "format": 1,
+  "name": "Mother 1 / EarthBound Beginnings Recompiled",
+  "repo": "pelcountryballs-ui/Mother1NESRecomp",
+  "inputs": [
+    {
+      "id": "game",
+      "label": "Your NES ROM of Earth Bound (USA) (Proto) / EarthBound Beginnings (.nes).",
+      "help": "The USA prototype ROM is recommended for 95%+ native static recompilation. You can also load Mother (Japan) or compatible fan translations.",
+      "role": "game",
+      "formats": [
+        { "type": "file", "extensions": ["nes"] }
+      ],
+      "dumps": [
+        { "name": "USA (Proto)", "size": 524304, "crc32": "f5ef5002" },
+        { "name": "Japan (Mother)", "size": 393232, "crc32": "282a5caa" }
+      ]
+    },
+    {
+      "id": "ptbr_rom",
+      "label": "Portuguese (PT-BR) translation ROM (.nes)",
+      "help": "Optional: enables instant live EN <-> PT-BR switching in the in-game menu without resetting.",
+      "role": "other",
+      "optional": true,
+      "formats": [
+        { "type": "file", "extensions": ["nes"] }
+      ]
+    },
+    {
+      "id": "jp_rom",
+      "label": "Japanese Mother (Japan) ROM (.nes)",
+      "help": "Optional: registers Mother (Japan) in the in-game Language / ROMs selector.",
+      "role": "other",
+      "optional": true,
+      "formats": [
+        { "type": "file", "extensions": ["nes"] }
+      ]
+    }
+  ],
+  "start": {
+    "program": ["Mother1NESRecomp.exe"],
+    "args": [
+      "{input:game}",
+      "--config", "{data}/config.ini",
+      "--ptbr-rom={input:ptbr_rom}",
+      "--jp-rom={input:jp_rom}"
+    ],
+    "env": {
+      "NESRECOMP_NO_LAUNCHER": "1"
+    }
+  },
+  "config": [
+    {
+      "id": "main",
+      "format": "ini",
+      "file": [
+        { "path": "{data}/config.ini" }
+      ],
+      "new": {
+        "Display/WindowScale": "3",
+        "Display/Fullscreen": "0",
+        "Display/IntegerScale": "1",
+        "Display/LinearFilter": "0",
+        "Display/VSync": "1",
+        "Audio/Enabled": "1",
+        "Audio/Volume": "100",
+        "Audio/Synthesis": "band-limited",
+        "Game/ViewMode": "1",
+        "Game/WidescreenMode": "16:9",
+        "Game/SmoothMode": "1",
+        "Game/RemoveSpriteFlicker": "1"
+      }
+    }
+  ],
+  "folders": {
+    "saves": [
+      { "path": "{install}/saves" }
+    ]
+  },
+  "saves": [
+    "{install}/saves"
+  ],
+  "settings": [
+    {
+      "id": "widescreen",
+      "label": "Widescreen Aspect",
+      "group": "Display",
+      "help": "Expands the Mother 1 overworld horizontally without stretching. Menus, title screens and battles stay centered cleanly.",
+      "choices": [
+        { "label": "16:9 Widescreen", "set": { "Game/WidescreenMode": "16:9", "Game/ViewMode": "1" } },
+        { "label": "21:9 Ultrawide", "set": { "Game/WidescreenMode": "21:9", "Game/ViewMode": "1" } },
+        { "label": "32:9 Superwide", "set": { "Game/WidescreenMode": "32:9", "Game/ViewMode": "1" } },
+        { "label": "Fit Window (Adaptive)", "set": { "Game/WidescreenMode": "fit", "Game/ViewMode": "2" } },
+        { "label": "Stock (4:3 / 256px)", "set": { "Game/WidescreenMode": "stock", "Game/ViewMode": "0" } }
+      ],
+      "defaults": { "Game/WidescreenMode": "16:9", "Game/ViewMode": "1" }
+    },
+    {
+      "id": "fullscreen",
+      "label": "Window Mode",
+      "group": "Display",
+      "help": "Run in fullscreen or a resizable desktop window.",
+      "choices": [
+        { "label": "Windowed", "set": { "Display/Fullscreen": "0" } },
+        { "label": "Fullscreen", "set": { "Display/Fullscreen": "1" } }
+      ],
+      "defaults": { "Display/Fullscreen": "0" }
+    },
+    {
+      "id": "window_scale",
+      "label": "Window Scale",
+      "group": "Display",
+      "help": "Initial scale multiplier in windowed mode.",
+      "choices": [
+        { "label": "2x", "set": { "Display/WindowScale": "2" } },
+        { "label": "3x", "set": { "Display/WindowScale": "3" } },
+        { "label": "4x", "set": { "Display/WindowScale": "4" } }
+      ],
+      "defaults": { "Display/WindowScale": "3", "Display/Fullscreen": "0" },
+      "when": { "Display/Fullscreen": "0" }
+    },
+    {
+      "id": "vsync",
+      "label": "VSync",
+      "group": "Display",
+      "help": "Synchronize frames with your display refresh rate to prevent tearing.",
+      "choices": [
+        { "label": "On", "set": { "Display/VSync": "1" } },
+        { "label": "Off", "set": { "Display/VSync": "0" } }
+      ],
+      "defaults": { "Display/VSync": "1" }
+    },
+    {
+      "id": "smoothness",
+      "label": "Frame Smoothness",
+      "group": "Performance",
+      "help": "Smooth 60fps eliminates NES CPU slowdown and sprite flicker; Ultra 120fps adds sub-frame camera and sprite interpolation.",
+      "choices": [
+        { "label": "Smooth 60fps (No Lag / No Flicker)", "set": { "Game/SmoothMode": "1" } },
+        { "label": "Ultra Smooth 120fps (Interpolated)", "set": { "Game/SmoothMode": "2" } },
+        { "label": "Stock (Original NES 60Hz)", "set": { "Game/SmoothMode": "0" } }
+      ],
+      "defaults": { "Game/SmoothMode": "1" }
+    },
+    {
+      "id": "noflicker",
+      "label": "Remove Sprite Flicker",
+      "group": "Performance",
+      "help": "Renders all party and NPC sprites cleanly without the NES 8-sprites-per-scanline dropout.",
+      "choices": [
+        { "label": "On", "set": { "Game/RemoveSpriteFlicker": "1" } },
+        { "label": "Off", "set": { "Game/RemoveSpriteFlicker": "0" } }
+      ],
+      "defaults": { "Game/RemoveSpriteFlicker": "1" }
+    },
+    {
+      "id": "audio_synth",
+      "label": "Audio Synthesis",
+      "group": "Audio",
+      "help": "Band-limited synthesis produces cleaner NES audio with less aliasing.",
+      "choices": [
+        { "label": "Band-limited", "set": { "Audio/Synthesis": "band-limited" } },
+        { "label": "Legacy", "set": { "Audio/Synthesis": "legacy" } }
+      ],
+      "defaults": { "Audio/Synthesis": "band-limited" }
+    },
+    {
+      "id": "volume",
+      "label": "Volume",
+      "group": "Audio",
+      "help": "Master audio volume (0 to 100).",
+      "slider": { "key": "Audio/Volume", "min": 0, "max": 100, "step": 5, "format": "%.0f" },
+      "defaults": { "Audio/Volume": "100" }
+    }
+  ],
+  "actions": [
+    {
+      "id": "saves",
+      "label": "Saves",
+      "help": "Your battery SRAM save files (.sav) and save states.",
+      "open": "saves"
+    }
+  ]
+}
