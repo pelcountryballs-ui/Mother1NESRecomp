@@ -508,7 +508,7 @@ index 4522c5c..19aa733 100644
  void cyc_ui_set_toast(const char *title, const char *body);
  /* Draw the menu and the toast over what the renderer holds (the picture and
 diff --git a/runner/cyc/cyc_ui_menu.c b/runner/cyc/cyc_ui_menu.c
-index e5889e2..970b9dc 100644
+index e5889e2..80b935a 100644
 --- a/runner/cyc/cyc_ui_menu.c
 +++ b/runner/cyc/cyc_ui_menu.c
 @@ -15,6 +15,7 @@
@@ -866,7 +866,7 @@ index e5889e2..970b9dc 100644
      if (open) refresh();
  }
  
-@@ -514,13 +774,19 @@ RecompRuntimeUi *cyc_ui_menu_create(const CycUiHost *host)
+@@ -514,17 +774,25 @@ RecompRuntimeUi *cyc_ui_menu_create(const CycUiHost *host)
  {
      s_host = *host;
      s_item_count = 0;
@@ -890,8 +890,16 @@ index e5889e2..970b9dc 100644
 +             "monitor's top rate. Never slows the game (fast-forward skips it).",
          RECOMP_RUNTIME_UI_BOOL, 0, 1, 1, NULL, 0, NULL);
  #ifdef NESRECOMP_CYCLE_HDPACK
-     add("cyc.hd.resolution", "Graphics", "HD resolution",
-@@ -554,10 +820,62 @@ RecompRuntimeUi *cyc_ui_menu_create(const CycUiHost *host)
+-    add("cyc.hd.resolution", "Graphics", "HD resolution",
+-        "Choose the rendering resolution for HD packs. Pack resolution uses the original pack size.",
++    add("cyc.hd.resolution", "Graphics",
++        pt ? "Resolução HD (packs)" : "HD resolution",
++        pt ? "Define a resolução para HD Packs (Padrão usa o tamanho original do pack)."
++           : "Choose the rendering resolution for HD packs. Pack resolution uses the original pack size.",
+         RECOMP_RUNTIME_UI_CHOICE, 0, 64, 1, s_hd_resolution_choices,
+         sizeof(s_hd_resolution_values) / sizeof(s_hd_resolution_values[0]), s_hd_resolution_values);
+ #endif
+@@ -554,10 +822,62 @@ RecompRuntimeUi *cyc_ui_menu_create(const CycUiHost *host)
                  HLE_CHOICES, 3, HLE_VALUES);
          }
      }
@@ -956,7 +964,7 @@ index e5889e2..970b9dc 100644
              RECOMP_RUNTIME_UI_ACTION, 0, 0, 0, NULL, 0, NULL);
      }
      if (x && x->menu_items)
-@@ -573,10 +891,18 @@ RecompRuntimeUi *cyc_ui_menu_create(const CycUiHost *host)
+@@ -573,10 +893,18 @@ RecompRuntimeUi *cyc_ui_menu_create(const CycUiHost *host)
          add("cyc.zapper.crosshair", "Zapper", "Crosshair", "Show the aiming marker.",
              RECOMP_RUNTIME_UI_BOOL, 0, 1, 1, NULL, 0, NULL);
      }
@@ -979,7 +987,7 @@ index e5889e2..970b9dc 100644
      refresh();
  
      RecompRuntimeUiStandardConfig std;
-@@ -644,9 +970,133 @@ void cyc_ui_nav(int input, bool repeat)
+@@ -644,9 +972,133 @@ void cyc_ui_nav(int input, bool repeat)
      const CycHostExtras *x = s_host.extras;
      if (x && x->ui_is_open && x->ui_is_open(x->ctx)) return;
      if (cyc_state_ui_is_open()) return;
@@ -1113,3 +1121,30 @@ index e5889e2..970b9dc 100644
  void cyc_ui_set_toast(const char *title, const char *body)
  {
      if (s_ui) recomp_runtime_ui_set_toast(s_ui, title, body);
+diff --git a/runner/cyc/input_test.c b/runner/cyc/input_test.c
+index f3fb0c5..2e9f28e 100644
+--- a/runner/cyc/input_test.c
++++ b/runner/cyc/input_test.c
+@@ -346,11 +346,11 @@ static void persistence(const char *dir)
+     cyc_settings_default(&s);
+     CHECK(!cyc_settings_load(&s, path, NULL, NULL));               /* no file: defaults stay */
+     CHECK(s.hd_resolution == 0);
+-    CHECK(s.audio_synthesis == 0);
++    CHECK(s.audio_synthesis == 1);
+     /* change every field */
+     s.window_scale = 5; s.fullscreen = 2; s.integer_scale = 0; s.linear_filter = 1;
+     s.audio_enabled = 0; s.volume = 35; s.skip_launcher = 1;
+-    s.audio_synthesis = 1;
++    s.audio_synthesis = 0;
+     s.rewind_enabled = 0; s.rewind_depth = 150; s.rewind_interval = 15;
+     s.hdpack_enabled = 0;
+     s.hd_resolution = 16;
+@@ -377,7 +377,7 @@ static void persistence(const char *dir)
+     CHECK(cyc_settings_load(&back, path, stderr, NULL));
+     CHECK(back.window_scale == 5 && back.fullscreen == 2 && back.integer_scale == 0 && back.linear_filter == 1);
+     CHECK(back.audio_enabled == 0 && back.volume == 35 && back.skip_launcher == 1);
+-    CHECK(back.audio_synthesis == 1);
++    CHECK(back.audio_synthesis == 0);
+     CHECK(back.rewind_enabled == 0 && back.rewind_depth == 150 && back.rewind_interval == 15);
+     CHECK(!back.hdpack_enabled && !strcmp(back.hdpack_dir,s.hdpack_dir));
+     CHECK(back.hd_resolution == 16);

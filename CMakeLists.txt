@@ -9,6 +9,7 @@ set(NESRECOMP_ROOT ${CMAKE_SOURCE_DIR}/nesrecomp)
 set(NESRECOMP_BACKEND "cycle" CACHE STRING "CPU backend: cycle or legacy")
 set_property(CACHE NESRECOMP_BACKEND PROPERTY STRINGS cycle legacy)
 option(NESRECOMP_ENABLE_TRACE "Build the TCP debug server / observability rings" OFF)
+option(MOTHER1_ENABLE_MODS "Enable mod packages and HD texture packs" ON)
 set(NESRECOMP_ROM "" CACHE FILEPATH "Path to base Mother 1 / EarthBound Beginnings (USA) ROM")
 
 if(NESRECOMP_BACKEND STREQUAL "cycle")
@@ -48,12 +49,17 @@ if(NESRECOMP_BACKEND STREQUAL "cycle")
     if(NESRECOMP_HOST_COMPILER)
         set(_mother1_recomp_arg RECOMPILER "${NESRECOMP_HOST_COMPILER}")
     endif()
+    set(_mother1_mods_args "")
+    if(MOTHER1_ENABLE_MODS)
+        set(_mother1_mods_args MODS HD_PACKS GAME_ID "mother1")
+    endif()
     nesrecomp_add_cycle_game(Mother1NESRecomp
         ROM "${NESRECOMP_ROM}"
         GAME_CONFIG "${CMAKE_SOURCE_DIR}/game.toml"
         BOXART "${CMAKE_SOURCE_DIR}/boxart.tga"
         PLAYERS 1
         REGION NTSC
+        ${_mother1_mods_args}
         ${_mother1_recomp_arg}
         HOST_EXTRAS
             "${CMAKE_SOURCE_DIR}/mother1_extras.c"

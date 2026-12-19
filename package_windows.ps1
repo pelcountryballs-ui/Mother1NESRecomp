@@ -1,7 +1,7 @@
 ﻿# Build a clean, portable, ROM-free Windows x64 release ZIP ready for
 # standalone distribution and RecompLauncher (includes recomplauncher.json).
 param(
-    [string]$Version = '1.0.3',
+    [string]$Version = '1.0.4',
     [string]$BuildDir = 'build-release',
     [string]$OutputDir = 'release'
 )
@@ -43,6 +43,12 @@ try {
 
     # Launcher UI assets (boxart, fonts, shaders, icons)
     Copy-Item -LiteralPath (Join-Path $bin 'assets') -Destination (Join-Path $stage 'assets') -Recurse
+
+    # Built-in mod packages (Replay capture, Twitch chat, etc.) when MODS is enabled
+    $modsSrc = Join-Path $bin 'mods'
+    if (Test-Path -LiteralPath $modsSrc) {
+        Copy-Item -LiteralPath $modsSrc -Destination (Join-Path $stage 'mods') -Recurse
+    }
 
     # RecompLauncher manifest at archive root (next to executable)
     Copy-Item -LiteralPath $manifest -Destination (Join-Path $stage 'recomplauncher.json')
@@ -101,6 +107,7 @@ Features:
   - Live In-Game Control Rebinding (ESC -> Controls / Shortcuts): keyboard, controller, triggers,
     button combos, preferred controller, analog deadzone, conflict warnings, Reset to Default
   - Band-limited NES audio synthesis enabled by default
+  - Mod packages & HD texture pack support enabled (GAME_ID: mother1)
   - 100% Portable: saves go to saves/ and settings to config.ini beside Mother1NESRecomp.exe
     (or into RecompLauncher's recompdata/ when launched through RecompLauncher).
 

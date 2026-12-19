@@ -27,6 +27,8 @@ Cycle-accurate static recompilation of **Mother 1 / EarthBound Beginnings (NES)*
   * Rebind all Player 1 buttons and host shortcuts for keyboard, controller buttons, triggers/axes, and **button combos** (e.g. `Back+Start`).
   * Includes **Preferred Controller** selector (keyboard stays active alongside it), **Analog Stick Deadzone** (`5%–95%`), **duplicate-binding conflict warnings**, and **Reset Controls to Default**.
 * **Clean Audio Default:** `band-limited` synthesis by default (switchable to `legacy` live).
+* **Mod Packages & HD Packs:** compiled with `MODS` + `HD_PACKS` (`GAME_ID: mother1`), ready for Mesen-compatible HD packs and `mods/packages/` plugins.
+* **CI & Cross-Platform:** GitHub Actions validates patches, manifests, PowerShell/shell syntax, and `cyc_input_test` on Ubuntu & Windows. Linux/macOS helper script included (`build_linux.sh`).
 * **Portable & RecompLauncher-ready:** unzip anywhere and run `Mother1NESRecomp.exe`, or install directly via [RecompLauncher](https://recomplauncher.com).
 
 ## ROM
@@ -71,7 +73,14 @@ cmake --build build-release --config Release --parallel
 Create a portable, ROM-free Windows release archive:
 
 ```powershell
-.\package_windows.ps1 -Version 1.0.3
+.\package_windows.ps1 -Version 1.0.4
+```
+
+### Build (Linux / macOS)
+
+```bash
+./setup.sh
+./build_linux.sh /path/to/Earth_Bound_USA.nes
 ```
 
 > _Based on [mstan/Mother1NESRecomp](https://github.com/mstan/Mother1NESRecomp) and [nesrecomp](https://github.com/mstan/nesrecomp)._
