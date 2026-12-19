@@ -1,7 +1,7 @@
 ﻿# Build a clean, portable, ROM-free Windows x64 release ZIP ready for
 # standalone distribution and RecompLauncher (includes recomplauncher.json).
 param(
-    [string]$Version = '1.0.0',
+    [string]$Version = '1.0.3',
     [string]$BuildDir = 'build-release',
     [string]$OutputDir = 'release'
 )
@@ -93,19 +93,26 @@ No ROM is included. Supply your own legally obtained NES ROM at first launch:
 Features:
   - True Widescreen Overworld: 16:9 (426x240), 21:9 (560x240), 32:9 (854x240), Fit, Stock 4:3
   - Smooth 60fps (zero NES CPU lag + zero 8-sprite flicker) & Ultra 120fps interpolation
-  - Multi-ROM Language Selector (ESC -> Language / ROMs)
+  - Live Rebalance & QoL (ESC -> Gameplay): Original / Balanced / Easy / Custom, independent
+    HP/ATK/DEF/EXP/Money/PSI/Encounter sliders, Fair Battles, Auto-Run 2x, Full PP on Save, Fast Battle Text
+  - Dynamic table discovery for USA, PT-BR, Japan (Mother), and compatible fan translations
+  - Multi-ROM Language Selector (ESC -> Language / ROMs) + EN / PT-BR in-game menu localization
+  - Fast-Forward Toggle (Tab / RT) with 2x/3x/4x/Uncapped speed and audio (Classic Speedup or Keep Pitch WSOLA)
+  - Live In-Game Control Rebinding (ESC -> Controls / Shortcuts): keyboard, controller, triggers,
+    button combos, preferred controller, analog deadzone, conflict warnings, Reset to Default
+  - Band-limited NES audio synthesis enabled by default
   - 100% Portable: saves go to saves/ and settings to config.ini beside Mother1NESRecomp.exe
     (or into RecompLauncher's recompdata/ when launched through RecompLauncher).
 
 Controls (default keyboard):
-  Arrow keys : D-Pad
-  Z          : A
-  X          : B (Hold to Run)
-  Enter      : Start
-  Backslash  : Select
-  Escape     : In-game Menu (Widescreen, 60/120fps, Language / ROMs, Controls)
-  Tab (hold) : Fast-forward
-  F7 / F8    : Save-state browser / Rewind
+  Arrow keys   : D-Pad
+  Z            : A
+  X            : B (Hold to Run; or Hold to Walk when Auto-Run 2x is enabled)
+  Enter        : Start
+  Backslash    : Select
+  Escape / RB  : In-game Menu (rebind controls & shortcuts live here)
+  Tab / RT     : Fast-forward (Toggle ON/OFF by default, keeps audio on)
+  F7 / F8      : Save-state browser / Rewind
 "@
     [IO.File]::WriteAllText((Join-Path $stage 'README.txt'), $readme, [Text.Encoding]::UTF8)
 

@@ -69,7 +69,14 @@
         "Game/ViewMode": "1",
         "Game/WidescreenMode": "16:9",
         "Game/SmoothMode": "1",
-        "Game/RemoveSpriteFlicker": "1"
+        "Game/RemoveSpriteFlicker": "1",
+        "Game/BalanceMode": "0",
+        "Game/EncounterMode": "0",
+        "Game/RunMode": "0",
+        "Game/MenuLanguage": "0",
+        "Input/FastForwardToggle": "1",
+        "Input/FastForwardSpeed": "2",
+        "Input/FastForwardAudio": "1"
       }
     }
   ],
@@ -153,6 +160,90 @@
         { "label": "Off", "set": { "Game/RemoveSpriteFlicker": "0" } }
       ],
       "defaults": { "Game/RemoveSpriteFlicker": "1" }
+    },
+    {
+      "id": "balance_mode",
+      "label": "Difficulty / Balance",
+      "group": "Gameplay",
+      "help": "Balanced and Easy tune enemy HP/ATK/DEF, EXP, Money, PSI PP cost, Fair Battles, Full PP on Save, and Fast Battle Text live.",
+      "choices": [
+        { "label": "Original (Classic NES)", "set": { "Game/BalanceMode": "0" } },
+        { "label": "Balanced (Recommended)", "set": { "Game/BalanceMode": "1" } },
+        { "label": "Easy / Story", "set": { "Game/BalanceMode": "2" } }
+      ],
+      "defaults": { "Game/BalanceMode": "0" }
+    },
+    {
+      "id": "encounter_mode",
+      "label": "Encounter Rate",
+      "group": "Gameplay",
+      "help": "Globally scales random battle frequency on the overworld.",
+      "choices": [
+        { "label": "Original (100%)", "set": { "Game/EncounterMode": "0" } },
+        { "label": "Reduced (-40%)", "set": { "Game/EncounterMode": "1" } },
+        { "label": "Low (-65%)", "set": { "Game/EncounterMode": "2" } },
+        { "label": "None (0%)", "set": { "Game/EncounterMode": "3" } }
+      ],
+      "defaults": { "Game/EncounterMode": "0" }
+    },
+    {
+      "id": "run_mode",
+      "label": "Run Mode",
+      "group": "Gameplay",
+      "help": "Auto-Run moves at 2x speed in the USA overworld (hold B to walk slowly).",
+      "choices": [
+        { "label": "Original (Hold B to Run)", "set": { "Game/RunMode": "0" } },
+        { "label": "Auto-Run 2x", "set": { "Game/RunMode": "1" } }
+      ],
+      "defaults": { "Game/RunMode": "0" }
+    },
+    {
+      "id": "menu_language",
+      "label": "Menu Language",
+      "group": "Gameplay",
+      "help": "Language used for the in-game runtime menu and notifications.",
+      "choices": [
+        { "label": "Auto (Follow ROM)", "set": { "Game/MenuLanguage": "0" } },
+        { "label": "English", "set": { "Game/MenuLanguage": "1" } },
+        { "label": "Português (PT-BR)", "set": { "Game/MenuLanguage": "2" } }
+      ],
+      "defaults": { "Game/MenuLanguage": "0" }
+    },
+    {
+      "id": "ff_toggle",
+      "label": "Fast-forward Mode",
+      "group": "Controls",
+      "help": "Toggle turns fast-forward ON/OFF with one press (Tab / RT); Hold stays active while held.",
+      "choices": [
+        { "label": "Toggle", "set": { "Input/FastForwardToggle": "1" } },
+        { "label": "Hold", "set": { "Input/FastForwardToggle": "0" } }
+      ],
+      "defaults": { "Input/FastForwardToggle": "1" }
+    },
+    {
+      "id": "ff_speed",
+      "label": "Fast-forward Speed",
+      "group": "Controls",
+      "help": "Target speed multiplier when fast-forwarding.",
+      "choices": [
+        { "label": "2x", "set": { "Input/FastForwardSpeed": "2" } },
+        { "label": "3x", "set": { "Input/FastForwardSpeed": "3" } },
+        { "label": "4x", "set": { "Input/FastForwardSpeed": "4" } },
+        { "label": "Uncapped", "set": { "Input/FastForwardSpeed": "0" } }
+      ],
+      "defaults": { "Input/FastForwardSpeed": "2" }
+    },
+    {
+      "id": "ff_audio",
+      "label": "Fast-forward Audio",
+      "group": "Audio",
+      "help": "Keep audio playing smoothly during fast-forward (WSOLA Keep Pitch preserves musical pitch).",
+      "choices": [
+        { "label": "On (Classic Speedup)", "set": { "Input/FastForwardAudio": "1" } },
+        { "label": "On (Keep Pitch - WSOLA)", "set": { "Input/FastForwardAudio": "2" } },
+        { "label": "Off (Muted)", "set": { "Input/FastForwardAudio": "0" } }
+      ],
+      "defaults": { "Input/FastForwardAudio": "1" }
     },
     {
       "id": "audio_synth",

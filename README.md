@@ -2,51 +2,58 @@
 
 <a href="https://recomplauncher.com"><picture><source media="(prefers-color-scheme: dark)" srcset="https://recomplauncher.com/assets/press/launcher/badge-light.svg"><img alt="Get it on RecompLauncher" src="https://recomplauncher.com/assets/press/launcher/badge-dark.svg" height="48"></picture></a>
 
-### Enhancements in this fork
-* **Cycle-Accurate Static Recompilation** (`nesrecomp` cycle backend, 93–95%+ native C execution).
-* **True Widescreen Overworld** (`16:9`, `21:9`, `32:9`, `Fit`, `Stock 4:3`) decoding 64×64 chunks, 16×16 metatiles, animated CHR, and off-screen sprites (`SPRITE_OBJECTS`).
-* **Smooth 60fps & Ultra 120fps Interpolation** (zero CPU slowdown via extra scanlines, zero 8-sprite-per-scanline flicker, and optional 120Hz sub-frame camera/sprite interpolation).
-* **Multi-ROM Language Selector** in the in-game menu (`ESC → Language / ROMs`): switch between English (USA), Português (PT-BR — instant live hot-swap without resetting!), 日本語 (Japan), and custom translation ROMs.
-* **Portable & RecompLauncher-ready:** unzip anywhere and run `Mother1NESRecomp.exe`, or install directly via [RecompLauncher](https://recomplauncher.com) (`recomplauncher.json` included at the root of every release archive).
+Cycle-accurate static recompilation of **Mother 1 / EarthBound Beginnings (NES)** using [nesrecomp](https://github.com/mstan/nesrecomp) and the shared `recomp-ui` Dear ImGui launcher and runtime menu. No ROM or ROM-derived generated code is included.
 
-> _This recompilation is a **byproduct of developing
-> [nesrecomp](https://github.com/mstan/nesrecomp)** — the games are the proving ground, the framework is the goal.
-> **These are in-development previews, not finished ports — expect rough
-> edges**, and depth will keep landing over months, not days. My time for any
-> one title is limited, so I ask for your patience. Contributions are welcome —
-> testing, issues, and PRs to the game or framework all help and will
-> accelerate this game's polish. More on the why at:
-> [Recomp + AI: 5 Months Later »](https://1379.tech/recomp-ai-5-months-later/)_
+## Features
 
-> **Development status:** This is largely untested beyond its initial boot and
-> basic-play bring-up. It was created at a community member's request as a base
-> for another developer to continue, not as a finished or supported port.
-> Expect incomplete behavior, bugs, and regressions.
-
-Static recompilation scaffold for Mother 1 / EarthBound Zero (NES) using
-NESRecomp.
-
-This project contains Mother-specific configuration and game hooks plus a
-Dear ImGui launcher wired through the shared `recomp-ui` submodule. It does not
-include a ROM or ROM-derived generated code.
+* **Cycle-Accurate Static Recompilation** (`nesrecomp` cycle backend, 95%+ native C execution, ~3× faster overworld than early builds via native intervals and `NESRECOMP_HEADROOM_COUNTERS=0`).
+* **True Widescreen Overworld** (`16:9`, `21:9`, `32:9`, `Fit`, `Stock 4:3`) decoding 64×64 chunks, 16×16 metatiles, animated CHR, and off-screen sprites (`SPRITE_OBJECTS`). Title, naming, and battle screens stay cleanly centered on black.
+* **Smooth 60fps & Ultra 120fps Interpolation** (zero 8-sprite-per-scanline flicker, optional 120Hz sub-frame camera/sprite interpolation, 60Hz VSync stall guard).
+* **Multi-ROM Language Selector** (`Esc` → `Language / ROMs`): switch between **English (USA)**, **Português (PT-BR — live hot-swap, zero reset, full native speed!)**, **日本語 (Japan)**, and custom ROMs.
+* **PT-BR & English In-Game Menu** (`Auto (Follow ROM)`, `English`, `Português (PT-BR)`) translating menus, controls, shortcuts, status messages, and toasts live.
+* **Live Rebalance & QoL (`Gameplay` / `Jogabilidade`):**
+  * Presets: `Original`, `Balanced (Recommended)`, `Easy / Story`, and `Custom`.
+  * Independent live controls: **Enemy HP** (`50%–125%`), **Enemy ATK/DEF** (`50%–125%`), **EXP Multiplier** (`1x–4x`), **Money Multiplier** (`1x–4x`), **PSI PP Cost** (`50%–100%`), and **Encounter Rate** (`100%`, `-40%`, `-65%`, `0%`).
+  * **Fair Battles:** replaces instant-KO `PK Beam γ` with `PK Beam β`, `Stone Origin` with Bash, `Super Bomb` with `Bomb`, and disables surprise death explosions/flames on regular foes (scripted battles preserved).
+  * **Auto-Run 2×:** walk at double speed automatically in the USA overworld (hold `B` to walk slowly).
+  * **Full PP on Save:** automatically refills 100% party PP when saving at a phone (updating the exact 16-bit save slot checksum).
+  * **Fast Battle Text:** drops battle message lag from 33 frames to 1 frame.
+  * Dynamic table signature scanning supports USA, PT-BR, Japan (`Mother (Japan)`), and ROM hacks that move banks.
+* **Fast-Forward Toggle with Audio (`Shortcuts` / `Atalhos`):**
+  * Mode: `Toggle` (default — press `Tab` / `RT` once) or `Hold`.
+  * Speed: `2x` (default), `3x`, `4x`, or `Uncapped`.
+  * Audio: `Off (Muted)`, `On (Classic Speedup)` (box-filter downsampling), or **`On (Keep Pitch)`** (real-time WSOLA time-stretch preserving musical pitch).
+* **Live In-Game Control Rebinding (`Controls` & `Shortcuts`):**
+  * Rebind all Player 1 buttons and host shortcuts for keyboard, controller buttons, triggers/axes, and **button combos** (e.g. `Back+Start`).
+  * Includes **Preferred Controller** selector (keyboard stays active alongside it), **Analog Stick Deadzone** (`5%–95%`), **duplicate-binding conflict warnings**, and **Reset Controls to Default**.
+* **Clean Audio Default:** `band-limited` synthesis by default (switchable to `legacy` live).
+* **Portable & RecompLauncher-ready:** unzip anywhere and run `Mother1NESRecomp.exe`, or install directly via [RecompLauncher](https://recomplauncher.com).
 
 ## ROM
 
-You must supply your own legally obtained ROM. The configured ROM has:
+Supply your own legally obtained ROM:
 
-- Mapper: 4 / MMC3
-- Payload CRC32: `00F0FBBC`
-- Battery-backed SRAM: yes
-- Controllers: one player
+- **Base ROM (recommended):** `Earth Bound (USA) (Proto).nes` (Mapper 4 / MMC3, battery SRAM, 1 player)
+  - Full file (with 16-byte iNES header): `524304` bytes, CRC32 `F5EF5002`
+  - PRG/CHR payload (header stripped): CRC32 `00F0FBBC`
+- **Also supported:** `Mother (Japan).nes` (`393232` bytes, CRC32 `282A5CAA`) and compatible US-based translations (e.g. PT-BR).
 
-Generate the local, ignored `generated/` directory before configuring the
-game build:
+## CLI Options
 
-```bat
-nesrecomp\build\recompiler\Release\NESRecomp.exe C:\path\to\your\game.nes --game game.toml
-```
+| Flag | Values | Description |
+| :--- | :--- | :--- |
+| `--widescreen` | `stock \| 16:9 \| 21:9 \| 32:9 \| fit` | Overworld widescreen aspect mode (default: `16:9`) |
+| `--smooth` | `stock \| 60 \| 120` | Frame smoothness (default: `60`) |
+| `--lang` | `en \| ptbr \| jp \| custom1 \| custom2` | Active language slot |
+| `--lang-rom` | `<path.nes>` | Load and activate a custom ROM |
+| `--ptbr-rom` | `<path.nes>` | Register (and activate) a PT-BR ROM |
+| `--jp-rom` | `<path.nes>` | Register a Japanese Mother ROM |
+| `--balance` | `original \| balanced \| easy` | Difficulty / rebalance preset |
+| `--encounters` | `original \| reduced \| low \| none` | Random encounter rate |
+| `--run` | `original \| auto` | Overworld run mode |
+| `--menu-lang` | `auto \| en \| ptbr` | In-game menu and toast language |
 
-## Build
+## Build (Cycle Backend — Windows x64)
 
 Fetch pinned submodules first:
 
@@ -54,10 +61,20 @@ Fetch pinned submodules first:
 setup.bat
 ```
 
+Configure and build (CMake automatically applies `patches/nesrecomp-msvc-cli.patch` and `patches/nesrecomp-ff-controls.patch` to `nesrecomp/`):
+
 ```bat
-cmake -S . -B build -G "Visual Studio 17 2022" -A x64
-cmake --build build --config Release
+cmake -S . -B build-release -G "Visual Studio 17 2022" -A x64 -DNESRECOMP_BACKEND=cycle -DNESRECOMP_ROM="C:\path\to\Earth Bound (USA) (Proto).nes"
+cmake --build build-release --config Release --parallel
 ```
+
+Create a portable, ROM-free Windows release archive:
+
+```powershell
+.\package_windows.ps1 -Version 1.0.3
+```
+
+> _Based on [mstan/Mother1NESRecomp](https://github.com/mstan/Mother1NESRecomp) and [nesrecomp](https://github.com/mstan/nesrecomp)._
 
 ## Third-party material
 

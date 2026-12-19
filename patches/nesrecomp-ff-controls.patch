@@ -1,5 +1,5 @@
 diff --git a/runner/cyc/cyc_input.c b/runner/cyc/cyc_input.c
-index 1519bfc..94ae743 100644
+index 1519bfc..d29ad13 100644
 --- a/runner/cyc/cyc_input.c
 +++ b/runner/cyc/cyc_input.c
 @@ -20,7 +20,7 @@ static const char *const BUTTON_LABELS[CYC_INPUT_BUTTONS] = { "A", "B", "Select"
@@ -11,22 +11,193 @@ index 1519bfc..94ae743 100644
  };
  
  const char *cyc_button_key(int b) { return b >= 0 && b < CYC_INPUT_BUTTONS ? BUTTON_KEYS[b] : ""; }
+@@ -236,11 +236,23 @@ void cyc_input_assign(const CycBindings *b, const CycInputFrame *f, int player_p
+                 break;
+             }
+     }
+-    /* a keyboard player 1 also plays on the first controller nobody named, so
+-     * plugging one in just works; the other gamepad players follow in order */
+-    if (b->source[0] == 1)
+-        for (int i = 0; i < pads; ++i)
+-            if (!taken[i]) { player_pad[0] = i; taken[i] = true; break; }
++    /* a keyboard player 1 also plays on its preferred controller if connected,
++     * else the first controller nobody named, so plugging one in just works;
++     * the other gamepad players follow in order */
++    if (b->source[0] == 1) {
++        if (b->device[0][0]) {
++            for (int i = 0; i < pads; ++i)
++                if (!taken[i] && f->pad_guid[i] && !strcmp(f->pad_guid[i], b->device[0])) {
++                    player_pad[0] = i;
++                    taken[i] = true;
++                    break;
++                }
++        }
++        if (player_pad[0] < 0) {
++            for (int i = 0; i < pads; ++i)
++                if (!taken[i]) { player_pad[0] = i; taken[i] = true; break; }
++        }
++    }
+     for (int p = 0; p < CYC_INPUT_PLAYERS; ++p) {
+         if (b->source[p] != 2 || player_pad[p] >= 0) continue;
+         for (int i = 0; i < pads; ++i)
 diff --git a/runner/cyc/cyc_sdl.c b/runner/cyc/cyc_sdl.c
-index 56b3855..4ad6f75 100644
+index 56b3855..303a0b9 100644
 --- a/runner/cyc/cyc_sdl.c
 +++ b/runner/cyc/cyc_sdl.c
-@@ -1873,6 +1873,10 @@ int cyc_sdl_main(const char *title_in, int scale)
+@@ -93,6 +93,7 @@
+ #include "recomp_launcher.h"
+ #endif
+ 
++#include <math.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
+@@ -587,6 +588,127 @@ static SDL_GameController *s_pads[CYC_INPUT_MAX_PADS];
+ static char s_pad_guid[CYC_INPUT_MAX_PADS][40];
+ static int  s_pad_count;
+ 
++int cyc_sdl_pad_count(void) { return s_pad_count; }
++const char *cyc_sdl_pad_name(int idx)
++{
++    return (idx >= 0 && idx < s_pad_count && s_pads[idx]) ? SDL_GameControllerName(s_pads[idx]) : "";
++}
++const char *cyc_sdl_pad_guid(int idx)
++{
++    return (idx >= 0 && idx < s_pad_count) ? s_pad_guid[idx] : "";
++}
++
++/* Real-time WSOLA pitch-preserving time-stretch for fast-forward audio. */
++#define FF_WSOLA_HA   512
++#define FF_WSOLA_N    1024
++#define FF_WSOLA_SRCH 192
++#define FF_WSOLA_CAP  16384
++
++typedef struct {
++    int16_t in[FF_WSOLA_CAP];
++    size_t  len;
++    size_t  pos;
++    int16_t prev_tail[FF_WSOLA_HA];
++    float   hann[FF_WSOLA_N];
++    bool    init;
++} FfWsola;
++
++static FfWsola s_ff_wsola;
++
++static void ff_wsola_reset(void)
++{
++    if (!s_ff_wsola.init) {
++        for (size_t i = 0; i < FF_WSOLA_N; ++i)
++            s_ff_wsola.hann[i] = 0.5f * (1.0f - cosf(6.28318530718f * (float)i / (float)FF_WSOLA_N));
++        s_ff_wsola.init = true;
++    }
++    s_ff_wsola.len = 0;
++    s_ff_wsola.pos = FF_WSOLA_SRCH;
++    memset(s_ff_wsola.prev_tail, 0, sizeof(s_ff_wsola.prev_tail));
++}
++
++static size_t ff_wsola_push(const int16_t *pcm, size_t n, int ratio, int volume, int16_t *out, size_t out_cap)
++{
++    if (!s_ff_wsola.init) ff_wsola_reset();
++    if (n > FF_WSOLA_CAP) { pcm += n - FF_WSOLA_CAP; n = FF_WSOLA_CAP; }
++    if (s_ff_wsola.len + n > FF_WSOLA_CAP) {
++        size_t keep_from = (s_ff_wsola.pos > FF_WSOLA_SRCH) ? (s_ff_wsola.pos - FF_WSOLA_SRCH) : 0;
++        if (keep_from > s_ff_wsola.len) keep_from = s_ff_wsola.len;
++        if (keep_from > 0) {
++            memmove(s_ff_wsola.in, s_ff_wsola.in + keep_from, (s_ff_wsola.len - keep_from) * sizeof(int16_t));
++            s_ff_wsola.len -= keep_from;
++            s_ff_wsola.pos -= keep_from;
++        }
++        if (s_ff_wsola.len + n > FF_WSOLA_CAP) {
++            size_t drop = s_ff_wsola.len + n - FF_WSOLA_CAP;
++            if (drop >= s_ff_wsola.len) {
++                s_ff_wsola.len = 0;
++                s_ff_wsola.pos = FF_WSOLA_SRCH;
++            } else {
++                memmove(s_ff_wsola.in, s_ff_wsola.in + drop, (s_ff_wsola.len - drop) * sizeof(int16_t));
++                s_ff_wsola.len -= drop;
++                s_ff_wsola.pos = (s_ff_wsola.pos > drop) ? (s_ff_wsola.pos - drop) : FF_WSOLA_SRCH;
++            }
++        }
++    }
++    for (size_t i = 0; i < n; ++i) {
++        int32_t s = pcm[i];
++        if (volume < 100) s = s * volume / 100;
++        s_ff_wsola.in[s_ff_wsola.len++] = (int16_t)s;
++    }
++
++    size_t hs = (size_t)(ratio < 2 ? 2 : ratio) * FF_WSOLA_HA;
++    size_t out_n = 0;
++    while (s_ff_wsola.pos >= FF_WSOLA_SRCH &&
++           s_ff_wsola.pos + FF_WSOLA_SRCH + FF_WSOLA_N <= s_ff_wsola.len &&
++           out_n + FF_WSOLA_HA <= out_cap) {
++        int best_delta = 0;
++        uint64_t best_sad = UINT64_MAX;
++        for (int d = -FF_WSOLA_SRCH; d <= FF_WSOLA_SRCH; d += 2) {
++            const int16_t *cand = s_ff_wsola.in + (ptrdiff_t)s_ff_wsola.pos + d;
++            uint64_t sad = 0;
++            for (size_t j = 0; j < FF_WSOLA_HA; j += 4) {
++                int diff = (int)s_ff_wsola.prev_tail[j] - (int)cand[j];
++                sad += (uint64_t)(diff < 0 ? -diff : diff);
++            }
++            if (sad < best_sad) { best_sad = sad; best_delta = d; }
++        }
++        /* Fine +/-1 sample refinement around best coarse match */
++        for (int dd = -1; dd <= 1; dd += 2) {
++            int d = best_delta + dd;
++            if (d < -FF_WSOLA_SRCH || d > FF_WSOLA_SRCH) continue;
++            const int16_t *cand = s_ff_wsola.in + (ptrdiff_t)s_ff_wsola.pos + d;
++            uint64_t sad = 0;
++            for (size_t j = 0; j < FF_WSOLA_HA; j += 4) {
++                int diff = (int)s_ff_wsola.prev_tail[j] - (int)cand[j];
++                sad += (uint64_t)(diff < 0 ? -diff : diff);
++            }
++            if (sad < best_sad) { best_sad = sad; best_delta = d; }
++        }
++
++        const int16_t *best = s_ff_wsola.in + (ptrdiff_t)s_ff_wsola.pos + best_delta;
++        for (size_t j = 0; j < FF_WSOLA_HA; ++j) {
++            float v = (float)s_ff_wsola.prev_tail[j] * s_ff_wsola.hann[j + FF_WSOLA_HA]
++                    + (float)best[j] * s_ff_wsola.hann[j];
++            int32_t iv = (int32_t)(v >= 0.0f ? v + 0.5f : v - 0.5f);
++            if (iv > 32767) iv = 32767;
++            if (iv < -32768) iv = -32768;
++            out[out_n++] = (int16_t)iv;
++        }
++        memcpy(s_ff_wsola.prev_tail, best + FF_WSOLA_HA, FF_WSOLA_HA * sizeof(int16_t));
++        s_ff_wsola.pos += hs;
++    }
++
++    if (s_ff_wsola.pos > FF_WSOLA_SRCH + 2048u) {
++        size_t drop = s_ff_wsola.pos - FF_WSOLA_SRCH;
++        if (drop > s_ff_wsola.len) drop = s_ff_wsola.len;
++        memmove(s_ff_wsola.in, s_ff_wsola.in + drop, (s_ff_wsola.len - drop) * sizeof(int16_t));
++        s_ff_wsola.len -= drop;
++        s_ff_wsola.pos -= drop;
++    }
++    return out_n;
++}
++
+ static void open_pads(void)
+ {
+     for (int i = 0; i < s_pad_count; ++i) SDL_GameControllerClose(s_pads[i]);
+@@ -1873,10 +1995,16 @@ int cyc_sdl_main(const char *title_in, int scale)
      bool prev[CYC_SC_COUNT] = { false };
      bool hold_input = false;     /* after the menu closes: until every key is up */
      bool was_open = false;
 +    bool ff_latched = false;
 +    bool prev_ff_active = false;
++    int prev_ff_audio = -1;
 +    int32_t ff_audio_acc = 0;
 +    int ff_audio_cnt = 0;
      SDL_SetWindowTitle(s_win, title);
  
      while (s_running) {
-@@ -1884,7 +1888,17 @@ int cyc_sdl_main(const char *title_in, int scale)
+ #ifdef CYC_WITH_RECOMP_UI
++        cyc_ui_menu_maybe_rebuild();
+         cyc_state_ui_configure(s_set.rewind_enabled, s_set.rewind_depth, s_set.rewind_interval);
+ #endif
+         vpad_tick(s_frames_done);
+@@ -1884,7 +2012,17 @@ int cyc_sdl_main(const char *title_in, int scale)
          tcp_tick();
          SDL_Event ev;
          bool open = menu_open();
@@ -44,7 +215,21 @@ index 56b3855..4ad6f75 100644
              /* The fullscreen chord belongs to the window, including while
               * the runtime menu is open; it must not also accept a menu row. */
              if ((ev.type == SDL_KEYDOWN || ev.type == SDL_KEYUP) &&
-@@ -1955,7 +1969,7 @@ int cyc_sdl_main(const char *title_in, int scale)
+@@ -1925,7 +2063,12 @@ int cyc_sdl_main(const char *title_in, int scale)
+                 apply_picture_scale();
+                 cyc_video_window_resized(ow, oh);
+             }
+-            else if (ev.type == SDL_CONTROLLERDEVICEADDED || ev.type == SDL_CONTROLLERDEVICEREMOVED) open_pads();
++            else if (ev.type == SDL_CONTROLLERDEVICEADDED || ev.type == SDL_CONTROLLERDEVICEREMOVED) {
++                open_pads();
++#ifdef CYC_WITH_RECOMP_UI
++                cyc_ui_menu_mark_rebuild();
++#endif
++            }
+             else if (ev.type == SDL_KEYDOWN) {
+ #ifdef CYC_DEV_UI
+                 if (!ev.key.repeat
+@@ -1955,7 +2098,7 @@ int cyc_sdl_main(const char *title_in, int scale)
              if (s_sc_hold[i]) st.shortcut[i] = true;
          bool edge[CYC_SC_COUNT];
          for (int i = 0; i < CYC_SC_COUNT; ++i) {
@@ -53,7 +238,7 @@ index 56b3855..4ad6f75 100644
              prev[i] = st.shortcut[i];
          }
          uint64_t now = now_ms();
-@@ -1967,6 +1981,15 @@ int cyc_sdl_main(const char *title_in, int scale)
+@@ -1967,6 +2110,29 @@ int cyc_sdl_main(const char *title_in, int scale)
              fflush(stdout);
          }
          if (edge[CYC_SC_DISK] && s_fds) cyc_host_disk_press(now, s_frames_done);
@@ -61,15 +246,43 @@ index 56b3855..4ad6f75 100644
 +            ff_latched = false;
 +        } else if (edge[CYC_SC_FAST_FORWARD] && !open) {
 +            ff_latched = !ff_latched;
-+            char fmsg[48];
-+            if (s_set.ff_speed >= 2) snprintf(fmsg, sizeof(fmsg), "%dx%s", s_set.ff_speed, s_set.ff_audio ? " (audio on)" : " (muted)");
-+            else snprintf(fmsg, sizeof(fmsg), "Uncapped%s", s_set.ff_audio ? " (audio on)" : " (muted)");
-+            note(ff_latched ? "Fast-forward ON" : "Fast-forward OFF", ff_latched ? fmsg : "Normal speed");
++            bool pt = false;
++#ifdef CYC_WITH_RECOMP_UI
++            pt = cyc_ui_is_ptbr();
++#endif
++            char fmsg[64];
++            if (s_set.ff_speed >= 2)
++                snprintf(fmsg, sizeof(fmsg), "%dx (%s)", s_set.ff_speed,
++                         s_set.ff_audio == 2 ? (pt ? "tom normal" : "keep pitch")
++                         : s_set.ff_audio == 1 ? (pt ? "áudio ligado" : "audio on")
++                         : (pt ? "sem som" : "muted"));
++            else
++                snprintf(fmsg, sizeof(fmsg), "%s (%s)", pt ? "Sem limite" : "Uncapped",
++                         s_set.ff_audio == 2 ? (pt ? "tom normal" : "keep pitch")
++                         : s_set.ff_audio == 1 ? (pt ? "áudio ligado" : "audio on")
++                         : (pt ? "sem som" : "muted"));
++            note(ff_latched ? (pt ? "Avanço rápido LIGADO" : "Fast-forward ON")
++                            : (pt ? "Avanço rápido DESLIGADO" : "Fast-forward OFF"),
++                 ff_latched ? fmsg : (pt ? "Velocidade normal" : "Normal speed"));
 +        }
          if (edge[CYC_SC_FULLSCREEN]) {
              s_set.fullscreen = s_set.fullscreen ? 0 : 1;
              apply_settings();
-@@ -2010,15 +2033,15 @@ int cyc_sdl_main(const char *title_in, int scale)
+@@ -1995,6 +2161,13 @@ int cyc_sdl_main(const char *title_in, int scale)
+         was_open = open;
+ 
+         /* the toast */
++#ifdef CYC_WITH_RECOMP_UI
++        {
++            char pt_t[64], pt_b[128];
++            if (cyc_ui_toast_take(pt_t, sizeof(pt_t), pt_b, sizeof(pt_b)))
++                note(pt_t, pt_b);
++        }
++#endif
+         const char *toast_title = NULL, *toast_body = NULL;
+         static char tt[64], tb[256];
+         CycDiskToast toast;
+@@ -2010,15 +2183,15 @@ int cyc_sdl_main(const char *title_in, int scale)
          }
          s_toast_up = toast_title != NULL;
          if (s_toast_up) {
@@ -88,7 +301,7 @@ index 56b3855..4ad6f75 100644
          bool online=false,replay=false;
  #ifdef NESRECOMP_NET
          online=nes_netplay_active();
-@@ -2073,7 +2096,7 @@ int cyc_sdl_main(const char *title_in, int scale)
+@@ -2073,7 +2246,7 @@ int cyc_sdl_main(const char *title_in, int scale)
               * frame runs on the emulation thread (see ib_present). */
              const bool parallel_frame = s_ib.on && s_extras && s_extras->present &&
                  s_extras->present_phase && s_extras->present_rate && s_extras->present_from_snapshot &&
@@ -97,7 +310,7 @@ index 56b3855..4ad6f75 100644
                  !online && !replay;
              if (parallel_frame) cyc_zapper_state(&s_present_zapper);
              if (parallel_frame && emu_start()) {
-@@ -2102,16 +2125,48 @@ int cyc_sdl_main(const char *title_in, int scale)
+@@ -2102,16 +2275,62 @@ int cyc_sdl_main(const char *title_in, int scale)
              }
  #endif
              loading = s_fds && cyc_host_frame_unpaced();
@@ -105,24 +318,38 @@ index 56b3855..4ad6f75 100644
 +            ff_active = !online && (s_set.ff_toggle ? ff_latched : st.shortcut[CYC_SC_FAST_FORWARD]);
 +            fast = !online && (ff_active || loading);
 +        }
-+        if (ff_active != prev_ff_active) {
++        if (ff_active != prev_ff_active || s_set.ff_audio != prev_ff_audio) {
 +            ff_audio_acc = 0;
 +            ff_audio_cnt = 0;
++            ff_wsola_reset();
 +            prev_ff_active = ff_active;
++            prev_ff_audio = s_set.ff_audio;
          }
          int16_t pcm[4096];
          size_t n;
          while ((n = cyc_audio_read(pcm, 4096)) > 0) {
              cyc_session_audio_mix(pcm,n,(unsigned)s_audio_rate);
              audio_samples_produced += n;
-+            const bool drop_for_fast = loading || (ff_active && !s_set.ff_audio);
++            const bool drop_for_fast = loading || (ff_active && s_set.ff_audio == 0);
              /* Keep latency bounded: skip a frame's audio if ~100 ms are queued. */
 -            if (replay || !dev || fast || open || inactive || s_review_paused || !s_set.audio_enabled || SDL_GetQueuedAudioSize(dev) >= (Uint32)(have.freq / 10) * 2)
 +            Uint32 queued = dev ? SDL_GetQueuedAudioSize(dev) : 0;
 +            Uint32 max_q = (Uint32)(have.freq / 10) * 2;
 +            if (replay || !dev || drop_for_fast || open || inactive || s_review_paused || !s_set.audio_enabled)
-                 continue;
-+            if (ff_active && s_set.ff_audio) {
++                continue;
++            if (ff_active && s_set.ff_audio == 2) {
++                /* Pitch-preserving WSOLA time-stretch. */
++                int ratio = (s_set.ff_speed >= 2) ? s_set.ff_speed : (queued > max_q / 2 ? 6 : 4);
++                if (queued >= max_q) continue;
++                int16_t out_pcm[4096];
++                size_t out_n = ff_wsola_push(pcm, n, ratio, s_set.volume, out_pcm, 4096);
++                if (out_n > 0) {
++                    SDL_QueueAudio(dev, out_pcm, (Uint32)(out_n * sizeof(int16_t)));
++                    audio_samples_queued += out_n;
++                }
++                continue;
++            }
++            if (ff_active && s_set.ff_audio == 1) {
 +                /* Box-filter downsample by speed so audio plays smoothly without crackling or mute. */
 +                int ratio = (s_set.ff_speed >= 2) ? s_set.ff_speed : (queued > max_q / 2 ? 6 : 4);
 +                if (queued >= max_q) continue;
@@ -142,13 +369,13 @@ index 56b3855..4ad6f75 100644
 +                    SDL_QueueAudio(dev, out_pcm, (Uint32)(out_n * sizeof(int16_t)));
 +                    audio_samples_queued += out_n;
 +                }
-+                continue;
+                 continue;
 +            }
 +            if (queued >= max_q) continue;
              if (s_set.volume < 100)
                  for (size_t i = 0; i < n; ++i) pcm[i] = (int16_t)(pcm[i] * s_set.volume / 100);
              SDL_QueueAudio(dev, pcm, (Uint32)(n * sizeof(int16_t)));
-@@ -2133,10 +2188,13 @@ int cyc_sdl_main(const char *title_in, int scale)
+@@ -2133,10 +2352,13 @@ int cyc_sdl_main(const char *title_in, int scale)
           * VSync. If a driver unexpectedly refuses to disable it, omit those
           * presents rather than slowing guest execution. */
          Uint64 tnow = SDL_GetPerformanceCounter();
@@ -164,7 +391,7 @@ index 56b3855..4ad6f75 100644
          if (present && !(unpaced && s_vsync_active) &&
              (!loading || tnow - shown >= frame_ticks)) {
              show(loading, toast_title, toast_body);
-@@ -2152,7 +2210,7 @@ int cyc_sdl_main(const char *title_in, int scale)
+@@ -2152,7 +2374,7 @@ int cyc_sdl_main(const char *title_in, int scale)
               * does not stay; it never waits more than half a frame. */
              static Uint64 s_pic_due;
              const bool steady = s_extras && s_extras->present_from_snapshot && s_extras->present_rate &&
@@ -173,7 +400,7 @@ index 56b3855..4ad6f75 100644
              /* Never hold a picture past 80% of its frame: one slow frame (a
               * goal) must not keep every later picture late. */
              if (s_pic_due > next + frame_ticks * 4 / 5) s_pic_due = next + frame_ticks * 4 / 5;
-@@ -2212,11 +2270,11 @@ int cyc_sdl_main(const char *title_in, int scale)
+@@ -2212,11 +2434,11 @@ int cyc_sdl_main(const char *title_in, int scale)
          if (s_exit_after >= 0 && s_frames_done >= s_exit_after) s_running = false;
          if(pacing_log)fprintf(pacing_log,"%ld,%llu,%llu\n",s_frames_done,(unsigned long long)SDL_GetPerformanceCounter(),(unsigned long long)shown);
  
@@ -187,7 +414,7 @@ index 56b3855..4ad6f75 100644
          /* In-between pictures (cyc_host_extras.h present_rate). They are
           * presentation only and give way to the next machine frame: the
           * ones that begin before it now, the rest during it (ib_present).
-@@ -2225,7 +2283,7 @@ int cyc_sdl_main(const char *title_in, int scale)
+@@ -2225,7 +2447,7 @@ int cyc_sdl_main(const char *title_in, int scale)
           * scheduled start instead. */
          s_ib.on = false;
          if (s_extras && s_extras->present_phase && s_extras->present_rate && !open && !inactive && !loading &&
@@ -197,9 +424,18 @@ index 56b3855..4ad6f75 100644
              const Uint64 origin = s_vsync_active ? start : shown;
              if (origin >= start) {
 diff --git a/runner/cyc/cyc_settings.c b/runner/cyc/cyc_settings.c
-index ba35645..baf7e93 100644
+index ba35645..4334e21 100644
 --- a/runner/cyc/cyc_settings.c
 +++ b/runner/cyc/cyc_settings.c
+@@ -25,7 +25,7 @@ void cyc_settings_default(CycSettings *s)
+     s->linear_filter = 0;
+     s->vsync = 1;
+     s->audio_enabled = 1;
+-    s->audio_synthesis = 0;
++    s->audio_synthesis = 1;
+     s->volume = 100;
+     s->skip_launcher = 0;
+     /* A game may start with rewind off (its snapshot slows the next frame,
 @@ -36,6 +36,9 @@ void cyc_settings_default(CycSettings *s)
      s->rewind_enabled = NESRECOMP_REWIND_DEFAULT;
      s->rewind_depth = 100;
@@ -215,7 +451,7 @@ index ba35645..baf7e93 100644
          case SEC_INPUT:
              if (eq_ci(key, "GameProfile")) snprintf(s->input_profile, sizeof s->input_profile, "%s", val);
 +            else if (eq_ci(key, "FastForwardToggle")) bad = !parse_int(val, &v) || (s->ff_toggle = v != 0, 0);
-+            else if (eq_ci(key, "FastForwardAudio")) bad = !parse_int(val, &v) || (s->ff_audio = v != 0, 0);
++            else if (eq_ci(key, "FastForwardAudio")) bad = !parse_int(val, &v) || (s->ff_audio = clampi(v, 0, 2), 0);
 +            else if (eq_ci(key, "FastForwardSpeed")) {
 +                if (!parse_int(val, &v) || (v != 0 && (v < 2 || v > 4))) bad = true;
 +                else s->ff_speed = v;
@@ -247,21 +483,32 @@ index 7f3a5de..9b5dcf2 100644
      int  view_mode;         /* RECOMP_RUNTIME_UI_VIEW_* of a game that has view modes; 0 native */
      int  zapper_mouse, zapper_crosshair; /* [Zapper], booleans (both default on) */
 diff --git a/runner/cyc/cyc_ui.h b/runner/cyc/cyc_ui.h
-index 4522c5c..c890d2a 100644
+index 4522c5c..19aa733 100644
 --- a/runner/cyc/cyc_ui.h
 +++ b/runner/cyc/cyc_ui.h
-@@ -86,6 +86,9 @@ void cyc_ui_toggle_menu(void);
+@@ -86,6 +86,20 @@ void cyc_ui_toggle_menu(void);
  bool cyc_ui_open_states(bool rewind);     /* replaces the ordinary runtime menu */
  /* Menu navigation (RecompRuntimeUiInput values). */
  void cyc_ui_nav(int input, bool repeat);
 +/* Live in-game binding capture while a Controls row is waiting for input. */
 +bool cyc_ui_is_capturing(void);
 +bool cyc_ui_capture_event(const union SDL_Event *ev);
++/* Optional Portuguese (PT-BR) localization for the runtime menu & toasts. */
++void cyc_ui_set_ptbr(bool ptbr);
++bool cyc_ui_is_ptbr(void);
++void cyc_ui_menu_mark_rebuild(void);
++void cyc_ui_menu_maybe_rebuild(void);
++void cyc_ui_toast_push(const char *title, const char *body);
++bool cyc_ui_toast_take(char *title_out, size_t title_cap, char *body_out, size_t body_cap);
++/* Connected SDL controller list (implemented in cyc_sdl.c). */
++int cyc_sdl_pad_count(void);
++const char *cyc_sdl_pad_name(int idx);
++const char *cyc_sdl_pad_guid(int idx);
  /* The toast (NULL, NULL clears it). */
  void cyc_ui_set_toast(const char *title, const char *body);
  /* Draw the menu and the toast over what the renderer holds (the picture and
 diff --git a/runner/cyc/cyc_ui_menu.c b/runner/cyc/cyc_ui_menu.c
-index e5889e2..d90290d 100644
+index e5889e2..970b9dc 100644
 --- a/runner/cyc/cyc_ui_menu.c
 +++ b/runner/cyc/cyc_ui_menu.c
 @@ -15,6 +15,7 @@
@@ -272,7 +519,7 @@ index e5889e2..d90290d 100644
  #ifdef NESRECOMP_NET
  #include "nes_netplay.h"
  #endif
-@@ -41,11 +42,28 @@ static const char *s_side_choices[MAX_SIDES + 1];
+@@ -41,11 +42,61 @@ static const char *s_side_choices[MAX_SIDES + 1];
  static int s_side_values[MAX_SIDES + 1];
  static char s_drive_desc[128], s_eject_label[48];
  static char s_axis_desc[MAX_AXES][160];
@@ -288,22 +535,56 @@ index e5889e2..d90290d 100644
  static char s_axis_key[MAX_AXES][24];
 -static char s_shortcut_key[CYC_SC_COUNT][24];
  static uint64_t s_quit_armed;
- static const char *const s_synthesis_choices[] = { "Legacy (default)", "Band-limited" };
-+static const char *const s_ff_mode_choices[] = { "Hold", "Toggle" };
-+static const char *const s_ff_speed_choices[] = { "2x", "3x", "4x", "Uncapped" };
+-static const char *const s_synthesis_choices[] = { "Legacy (default)", "Band-limited" };
++static bool s_ptbr;
++static bool s_rebuild_pending;
++static char s_pending_toast_title[64];
++static char s_pending_toast_body[128];
++static bool s_pending_toast;
++static const char *const s_synthesis_choices_en[] = { "Legacy", "Band-limited (default)" };
++static const char *const s_synthesis_choices_pt[] = { "Legado", "Band-limited (padrão)" };
++static const char *const s_ff_mode_choices_en[] = { "Hold", "Toggle" };
++static const char *const s_ff_mode_choices_pt[] = { "Segurar", "Alternar (Toggle)" };
++static const char *const s_ff_speed_choices_en[] = { "2x", "3x", "4x", "Uncapped" };
++static const char *const s_ff_speed_choices_pt[] = { "2x", "3x", "4x", "Sem limite" };
 +static const int s_ff_speed_values[] = { 2, 3, 4, 0 };
++static const char *const s_ff_audio_choices_en[] = { "Off (Muted)", "On (Classic Speedup)", "On (Keep Pitch)" };
++static const char *const s_ff_audio_choices_pt[] = { "Desligado (Mudo)", "Ligado (Acelerado)", "Ligado (Tom Normal)" };
++
++static char s_pad_dev_labels[CYC_INPUT_MAX_PADS + 2][96];
++static const char *s_pad_dev_choices[CYC_INPUT_MAX_PADS + 2];
++static char s_pad_dev_guids[CYC_INPUT_MAX_PADS + 2][40];
++static int  s_pad_dev_count;
++
++static const char *ui_btn_label(int i)
++{
++    if (!s_ptbr) return cyc_button_label(i);
++    static const char *const PT[CYC_INPUT_BUTTONS] = { "A", "B", "Select", "Start", "Cima", "Baixo", "Esquerda", "Direita" };
++    return (i >= 0 && i < CYC_INPUT_BUTTONS) ? PT[i] : "";
++}
++
++static const char *ui_sc_label(int i)
++{
++    if (!s_ptbr) return cyc_shortcut_label(i);
++    static const char *const PT[CYC_SC_COUNT] = {
++        "Disco (trocar lado)", "Menu", "Avanço rápido", "Captura de tela", "Tela cheia", "Estados salvos", "Voltar no tempo"
++    };
++    return (i >= 0 && i < CYC_SC_COUNT) ? PT[i] : "";
++}
 +
 +typedef struct {
 +    bool active;
 +    bool is_pad;
 +    bool is_shortcut;
 +    int  index;
++    uint32_t combo_mask;
++    uint32_t held_mask;
 +} CaptureState;
 +static CaptureState s_capture;
  #ifdef NESRECOMP_CYCLE_HDPACK
  static const int s_hd_resolution_values[] = {0, 1, 2, 4, 8, 16, 32, 64};
  static const char *const s_hd_resolution_choices[] = {
-@@ -261,6 +279,29 @@ static void add(const char *key, const char *section, const char *label, const c
+@@ -261,6 +312,114 @@ static void add(const char *key, const char *section, const char *label, const c
      it->choice_values = values;
  }
  
@@ -318,29 +599,114 @@ index e5889e2..d90290d 100644
 +    return &s_host.settings->bind.button[0][s_capture.index];
 +}
 +
++static void find_bind_conflicts(bool is_pad, bool is_sc, int idx, int val, char *out, size_t cap)
++{
++    if (!out || !cap) return;
++    out[0] = 0;
++    if (!val || !s_host.settings) return;
++    const CycBindings *b = &s_host.settings->bind;
++    size_t at = 0;
++    for (int i = 0; i < CYC_INPUT_BUTTONS; ++i) {
++        if (!is_sc && i == idx) continue;
++        int other = is_pad ? b->button[0][i].pad : b->button[0][i].key;
++        if (other == val) {
++            int w = snprintf(out + at, cap - at, "%s%s", at ? ", " : "", ui_btn_label(i));
++            if (w > 0 && (size_t)w < cap - at) at += (size_t)w;
++        }
++    }
++    for (int i = 0; i < CYC_SC_COUNT; ++i) {
++        if (b->shortcut_off & (1u << i)) continue;
++        if (is_sc && i == idx) continue;
++        int other = is_pad ? b->shortcut[i].pad : b->shortcut[i].key;
++        if (other == val) {
++            int w = snprintf(out + at, cap - at, "%s%s", at ? ", " : "", ui_sc_label(i));
++            if (w > 0 && (size_t)w < cap - at) at += (size_t)w;
++        }
++    }
++}
++
++static void finish_bind_status(bool is_pad, bool is_sc, int idx, int val, const char *val_name)
++{
++    char conflicts[128];
++    find_bind_conflicts(is_pad, is_sc, idx, val, conflicts, sizeof(conflicts));
++    char msg[256];
++    const char *act = is_sc ? ui_sc_label(idx) : ui_btn_label(idx);
++    const char *dev = is_pad ? (s_ptbr ? "Controle" : "Pad") : (s_ptbr ? "Tecla" : "Key");
++    if (conflicts[0]) {
++        snprintf(msg, sizeof(msg),
++                 s_ptbr ? "%s (%s) -> %s  [CONFLITO: %s]" : "%s (%s) -> %s  [CONFLICT: %s]",
++                 act, dev, val_name, conflicts);
++    } else {
++        snprintf(msg, sizeof(msg), "%s (%s) -> %s", act, dev, val_name);
++    }
++    recomp_runtime_ui_set_status(s_ui, msg);
++}
++
++static void rebuild_pad_device_list(void)
++{
++    s_pad_dev_count = 0;
++    s_pad_dev_guids[0][0] = 0;
++    snprintf(s_pad_dev_labels[0], sizeof(s_pad_dev_labels[0]), "%s",
++             s_ptbr ? "Auto (Qualquer controle)" : "Auto (Any controller)");
++    s_pad_dev_choices[0] = s_pad_dev_labels[0];
++    s_pad_dev_count = 1;
++
++    int connected = cyc_sdl_pad_count();
++    if (connected > CYC_INPUT_MAX_PADS) connected = CYC_INPUT_MAX_PADS;
++    bool found_saved = (!s_host.settings || !s_host.settings->bind.device[0][0]);
++    for (int i = 0; i < connected; ++i) {
++        const char *name = cyc_sdl_pad_name(i);
++        const char *guid = cyc_sdl_pad_guid(i);
++        snprintf(s_pad_dev_guids[s_pad_dev_count], sizeof(s_pad_dev_guids[0]), "%s", guid ? guid : "");
++        snprintf(s_pad_dev_labels[s_pad_dev_count], sizeof(s_pad_dev_labels[0]), "%d: %s",
++                 i + 1, (name && *name) ? name : "Controller");
++        s_pad_dev_choices[s_pad_dev_count] = s_pad_dev_labels[s_pad_dev_count];
++        if (!found_saved && guid && !strcmp(guid, s_host.settings->bind.device[0])) found_saved = true;
++        s_pad_dev_count++;
++    }
++    if (!found_saved && s_host.settings && s_host.settings->bind.device[0][0] && s_pad_dev_count < CYC_INPUT_MAX_PADS + 2) {
++        snprintf(s_pad_dev_guids[s_pad_dev_count], sizeof(s_pad_dev_guids[0]), "%s", s_host.settings->bind.device[0]);
++        snprintf(s_pad_dev_labels[s_pad_dev_count], sizeof(s_pad_dev_labels[0]), "%s",
++                 s_ptbr ? "(Controle salvo desconectado)" : "(Saved controller disconnected)");
++        s_pad_dev_choices[s_pad_dev_count] = s_pad_dev_labels[s_pad_dev_count];
++        s_pad_dev_count++;
++    }
++}
++
 +static void format_bind_row(char *out, size_t n, const char *name, bool is_pad, bool is_sc, int idx, const CycBinding *b)
 +{
++    const char *dev = is_pad ? (s_ptbr ? "Controle" : "Pad") : (s_ptbr ? "Tecla" : "Key");
 +    if (s_capture.active && s_capture.is_pad == is_pad && s_capture.is_shortcut == is_sc && s_capture.index == idx) {
-+        snprintf(out, n, "%s (%s): [Press %s...]", name, is_pad ? "Pad" : "Key", is_pad ? "button" : "key");
++        if (is_pad && s_capture.combo_mask) {
++            char held[64];
++            cyc_pad_text(CYC_PAD_COMBO(s_capture.combo_mask), held, sizeof(held));
++            snprintf(out, n, s_ptbr ? "%s (%s): [%s - solte...]" : "%s (%s): [%s - release...]", name, dev, held);
++        } else if (s_ptbr) {
++            snprintf(out, n, "%s (%s): [Pressione %s...]", name, dev, is_pad ? "botão/combo" : "tecla");
++        } else {
++            snprintf(out, n, "%s (%s): [Press %s...]", name, dev, is_pad ? "button/combo" : "key");
++        }
 +        return;
 +    }
 +    char val[64];
 +    if (is_pad) cyc_pad_text(b->pad, val, sizeof(val));
 +    else cyc_key_text(b->key, val, sizeof(val));
-+    snprintf(out, n, "%s (%s): %s", name, is_pad ? "Pad" : "Key", val);
++    if (s_ptbr && (!strcmp(val, "None") || !strcmp(val, "none")))
++        snprintf(val, sizeof(val), "Nenhum");
++    snprintf(out, n, "%s (%s): %s", name, dev, val);
 +}
 +
  /* Refresh every row whose text follows the machine (before each draw). */
  static void refresh(void)
  {
-@@ -293,12 +334,15 @@ static void refresh(void)
+@@ -293,12 +452,15 @@ static void refresh(void)
                                                                               : from);
          }
      }
 +    for (int i = 0; i < CYC_INPUT_BUTTONS; ++i) {
 +        const CycBinding *b = &s_host.settings->bind.button[0][i];
-+        format_bind_row(s_btn_k_label[i], sizeof(s_btn_k_label[i]), cyc_button_label(i), false, false, i, b);
-+        format_bind_row(s_btn_p_label[i], sizeof(s_btn_p_label[i]), cyc_button_label(i), true, false, i, b);
++        format_bind_row(s_btn_k_label[i], sizeof(s_btn_k_label[i]), ui_btn_label(i), false, false, i, b);
++        format_bind_row(s_btn_p_label[i], sizeof(s_btn_p_label[i]), ui_btn_label(i), true, false, i, b);
 +    }
      for (int i = 0; i < CYC_SC_COUNT; ++i) {
 -        char hint[64];
@@ -349,22 +715,29 @@ index e5889e2..d90290d 100644
 -            snprintf(hint, sizeof(hint), "unbound");
 -        snprintf(s_shortcut_label[i], sizeof(s_shortcut_label[i]), "%s: %s", cyc_shortcut_label(i), hint);
 +        const CycBinding *b = &s_host.settings->bind.shortcut[i];
-+        format_bind_row(s_sc_k_label[i], sizeof(s_sc_k_label[i]), cyc_shortcut_label(i), false, true, i, b);
-+        format_bind_row(s_sc_p_label[i], sizeof(s_sc_p_label[i]), cyc_shortcut_label(i), true, true, i, b);
++        format_bind_row(s_sc_k_label[i], sizeof(s_sc_k_label[i]), ui_sc_label(i), false, true, i, b);
++        format_bind_row(s_sc_p_label[i], sizeof(s_sc_p_label[i]), ui_sc_label(i), true, true, i, b);
      }
  }
  
-@@ -318,6 +362,9 @@ static int get_value(void *ctx, const RecompRuntimeUiItem *it, int *out)
+@@ -318,6 +480,16 @@ static int get_value(void *ctx, const RecompRuntimeUiItem *it, int *out)
      else if (is_key(it, RECOMP_RUNTIME_UI_KEY_AUDIO)) *out = s->audio_enabled;
      else if (is_key(it, RECOMP_RUNTIME_UI_KEY_VOLUME)) *out = s->volume;
      else if (is_key(it, "audio.synthesis")) *out = s->audio_synthesis;
 +    else if (is_key(it, "cyc.ff.toggle")) *out = s->ff_toggle ? 1 : 0;
 +    else if (is_key(it, "cyc.ff.speed")) *out = s->ff_speed;
-+    else if (is_key(it, "cyc.ff.audio")) *out = s->ff_audio ? 1 : 0;
++    else if (is_key(it, "cyc.ff.audio")) *out = s->ff_audio;
++    else if (is_key(it, "cyc.pad.deadzone")) *out = s->bind.deadzone[0];
++    else if (is_key(it, "cyc.pad.device")) {
++        int found = 0;
++        for (int i = 1; i < s_pad_dev_count; ++i)
++            if (s_pad_dev_guids[i][0] && !strcmp(s_pad_dev_guids[i], s->bind.device[0])) { found = i; break; }
++        *out = found;
++    }
      else if (is_key(it, "cyc.zapper.mouse")) *out = s->zapper_mouse;
      else if (is_key(it, "cyc.zapper.crosshair")) *out = s->zapper_crosshair;
      else if (is_key(it, RECOMP_RUNTIME_UI_KEY_VIEW_MODE)) *out = x && x->get_view_mode ? x->get_view_mode(x->ctx) : s->view_mode;
-@@ -376,6 +423,12 @@ static int set_value(void *ctx, const RecompRuntimeUiItem *it, int v)
+@@ -376,6 +548,22 @@ static int set_value(void *ctx, const RecompRuntimeUiItem *it, int v)
          if (v < 0 || v > 1) return 0;
          s->audio_synthesis = v;
      }
@@ -373,21 +746,35 @@ index e5889e2..d90290d 100644
 +        if (v != 0 && (v < 2 || v > 4)) return 0;
 +        s->ff_speed = v;
 +    }
-+    else if (is_key(it, "cyc.ff.audio")) s->ff_audio = v != 0;
++    else if (is_key(it, "cyc.ff.audio")) {
++        if (v < 0 || v > 2) return 0;
++        s->ff_audio = v;
++    }
++    else if (is_key(it, "cyc.pad.deadzone")) {
++        s->bind.deadzone[0] = v < 5 ? 5 : v > 95 ? 95 : v;
++    }
++    else if (is_key(it, "cyc.pad.device")) {
++        if (v < 0 || v >= s_pad_dev_count) return 0;
++        snprintf(s->bind.device[0], sizeof(s->bind.device[0]), "%s", s_pad_dev_guids[v]);
++    }
      else if (is_key(it, "cyc.zapper.mouse")) s->zapper_mouse = v != 0;
      else if (is_key(it, "cyc.zapper.crosshair")) s->zapper_crosshair = v != 0;
      else if (is_key(it, RECOMP_RUNTIME_UI_KEY_VIEW_MODE)) {
-@@ -442,6 +495,62 @@ static int run_action(void *ctx, const RecompRuntimeUiItem *it)
+@@ -442,15 +630,87 @@ static int run_action(void *ctx, const RecompRuntimeUiItem *it)
          if (ok) recomp_runtime_ui_close(s_ui);
          return ok;
      }
 +    if (it->key && !strncmp(it->key, "cyc.bind.btn.k.", 15)) {
 +        int idx = atoi(it->key + 15);
 +        if (idx >= 0 && idx < CYC_INPUT_BUTTONS) {
++            memset(&s_capture, 0, sizeof(s_capture));
 +            s_capture.active = true; s_capture.is_pad = false; s_capture.is_shortcut = false; s_capture.index = idx;
 +            refresh();
 +            char msg[128];
-+            snprintf(msg, sizeof(msg), "Press a key for %s (Esc cancels, Delete clears)", cyc_button_label(idx));
++            snprintf(msg, sizeof(msg),
++                     s_ptbr ? "Pressione uma tecla para %s (Esc cancela, Delete limpa)"
++                            : "Press a key for %s (Esc cancels, Delete clears)",
++                     ui_btn_label(idx));
 +            recomp_runtime_ui_set_status(s_ui, msg);
 +            return 1;
 +        }
@@ -395,10 +782,14 @@ index e5889e2..d90290d 100644
 +    if (it->key && !strncmp(it->key, "cyc.bind.btn.p.", 15)) {
 +        int idx = atoi(it->key + 15);
 +        if (idx >= 0 && idx < CYC_INPUT_BUTTONS) {
++            memset(&s_capture, 0, sizeof(s_capture));
 +            s_capture.active = true; s_capture.is_pad = true; s_capture.is_shortcut = false; s_capture.index = idx;
 +            refresh();
 +            char msg[128];
-+            snprintf(msg, sizeof(msg), "Press a controller button/trigger for %s (Esc cancels)", cyc_button_label(idx));
++            snprintf(msg, sizeof(msg),
++                     s_ptbr ? "Pressione botão, gatilho ou combo para %s (Esc cancela)"
++                            : "Press button, trigger, or combo for %s (Esc cancels)",
++                     ui_btn_label(idx));
 +            recomp_runtime_ui_set_status(s_ui, msg);
 +            return 1;
 +        }
@@ -406,10 +797,14 @@ index e5889e2..d90290d 100644
 +    if (it->key && !strncmp(it->key, "cyc.bind.sc.k.", 14)) {
 +        int idx = atoi(it->key + 14);
 +        if (idx >= 0 && idx < CYC_SC_COUNT) {
++            memset(&s_capture, 0, sizeof(s_capture));
 +            s_capture.active = true; s_capture.is_pad = false; s_capture.is_shortcut = true; s_capture.index = idx;
 +            refresh();
 +            char msg[128];
-+            snprintf(msg, sizeof(msg), "Press a key for %s (Esc cancels, Delete clears)", cyc_shortcut_label(idx));
++            snprintf(msg, sizeof(msg),
++                     s_ptbr ? "Pressione uma tecla para %s (Esc cancela, Delete limpa)"
++                            : "Press a key for %s (Esc cancels, Delete clears)",
++                     ui_sc_label(idx));
 +            recomp_runtime_ui_set_status(s_ui, msg);
 +            return 1;
 +        }
@@ -417,10 +812,14 @@ index e5889e2..d90290d 100644
 +    if (it->key && !strncmp(it->key, "cyc.bind.sc.p.", 14)) {
 +        int idx = atoi(it->key + 14);
 +        if (idx >= 0 && idx < CYC_SC_COUNT) {
++            memset(&s_capture, 0, sizeof(s_capture));
 +            s_capture.active = true; s_capture.is_pad = true; s_capture.is_shortcut = true; s_capture.index = idx;
 +            refresh();
 +            char msg[128];
-+            snprintf(msg, sizeof(msg), "Press a controller button/trigger for %s (Esc cancels)", cyc_shortcut_label(idx));
++            snprintf(msg, sizeof(msg),
++                     s_ptbr ? "Pressione botão, gatilho ou combo para %s (Esc cancela)"
++                            : "Press button, trigger, or combo for %s (Esc cancels)",
++                     ui_sc_label(idx));
 +            recomp_runtime_ui_set_status(s_ui, msg);
 +            return 1;
 +        }
@@ -434,13 +833,24 @@ index e5889e2..d90290d 100644
 +        s_capture.active = false;
 +        refresh();
 +        if (s_host.save) s_host.save();
-+        recomp_runtime_ui_set_status(s_ui, "Controls reset to defaults");
++        recomp_runtime_ui_set_status(s_ui, s_ptbr ? "Controles restaurados para o padrão" : "Controls reset to defaults");
 +        return 1;
 +    }
      if (is_key(it, "cyc.quit")) {
          uint64_t now = s_host.now_ms();
          if (s_quit_armed && now - s_quit_armed < 3000) { s_host.quit(); return 1; }
-@@ -481,7 +590,6 @@ static int is_enabled(void *ctx, const RecompRuntimeUiItem *it)
+         s_quit_armed = now;
+         recomp_runtime_ui_set_status(s_ui,
+ #ifdef NESRECOMP_NET
+-            nes_netplay_active()?"Press again to leave the match":
++            nes_netplay_active()?(s_ptbr?"Pressione novamente para sair da partida":"Press again to leave the match"):
+ #endif
+-            "Press again to quit");
++            (s_ptbr?"Pressione novamente para sair":"Press again to quit"));
+         return 0;
+     }
+     if (game_row(it) && x && x->menu_callbacks && x->menu_callbacks->run_action) {
+@@ -481,7 +741,6 @@ static int is_enabled(void *ctx, const RecompRuntimeUiItem *it)
  #endif
      (void)ctx;
      const CycHostExtras *x = s_host.extras;
@@ -448,7 +858,7 @@ index e5889e2..d90290d 100644
      if (axis_of(it) >= 0) {
          const NesFdsHleAxis *ax = &nes_fds_hle_axes(NULL)[axis_of(it)];
          const NesFdsHlePlan *p = cyc_host_hle_plan();
-@@ -507,6 +615,7 @@ static void visibility(void *ctx, int open)
+@@ -507,6 +766,7 @@ static void visibility(void *ctx, int open)
  {
      (void)ctx;
      s_quit_armed = 0;
@@ -456,49 +866,120 @@ index e5889e2..d90290d 100644
      if (open) refresh();
  }
  
-@@ -554,10 +663,39 @@ RecompRuntimeUi *cyc_ui_menu_create(const CycUiHost *host)
+@@ -514,13 +774,19 @@ RecompRuntimeUi *cyc_ui_menu_create(const CycUiHost *host)
+ {
+     s_host = *host;
+     s_item_count = 0;
++    const bool pt = s_ptbr;
++    const char *sec_ctrl = pt ? "Controles" : "Controls";
++    const char *sec_sc   = pt ? "Atalhos"   : "Shortcuts";
+     const CycHostExtras *x = host->extras;
+-    add("audio.synthesis", "Audio", "Audio synthesis",
+-        "Applies immediately. Legacy keeps the current sound.",
+-        RECOMP_RUNTIME_UI_CHOICE, 0, 1, 1, s_synthesis_choices, 2, NULL);
++    add("audio.synthesis", "Audio",
++        pt ? "Síntese de áudio" : "Audio synthesis",
++        pt ? "Aplica na hora. Legado mantém o som clássico."
++           : "Applies immediately. Legacy keeps the current sound.",
++        RECOMP_RUNTIME_UI_CHOICE, 0, 1, 1, pt ? s_synthesis_choices_pt : s_synthesis_choices_en, 2, NULL);
+     add("cyc.vsync", "Graphics", "VSync",
+-        "Wait for the display before each picture: no tearing. Not needed with FreeSync / G-Sync below the "
+-        "monitor's top rate. Never slows the game (fast-forward skips it).",
++        pt ? "Sincroniza com o monitor para evitar tearing (desativado no avanço rápido)."
++           : "Wait for the display before each picture: no tearing. Not needed with FreeSync / G-Sync below the "
++             "monitor's top rate. Never slows the game (fast-forward skips it).",
+         RECOMP_RUNTIME_UI_BOOL, 0, 1, 1, NULL, 0, NULL);
+ #ifdef NESRECOMP_CYCLE_HDPACK
+     add("cyc.hd.resolution", "Graphics", "HD resolution",
+@@ -554,10 +820,62 @@ RecompRuntimeUi *cyc_ui_menu_create(const CycUiHost *host)
                  HLE_CHOICES, 3, HLE_VALUES);
          }
      }
++    rebuild_pad_device_list();
++    add("cyc.pad.device", sec_ctrl,
++        pt ? "Controle Preferido" : "Preferred Controller",
++        pt ? "Escolha qual controle conectado priorizar (teclado continua funcionando junto)."
++           : "Choose which connected controller to prioritize (keyboard stays active).",
++        RECOMP_RUNTIME_UI_CHOICE, 0, s_pad_dev_count - 1, 1, s_pad_dev_choices, (size_t)s_pad_dev_count, NULL);
++    add("cyc.pad.deadzone", sec_ctrl,
++        pt ? "Zona Morta do Analógico (%)" : "Analog Stick Deadzone (%)",
++        pt ? "Sensibilidade do direcional analógico esquerdo (5% a 95%)."
++           : "Threshold for the left analog stick (5% to 95%).",
++        RECOMP_RUNTIME_UI_INT, 5, 95, 5, NULL, 0, NULL);
 +    for (int i = 0; i < CYC_INPUT_BUTTONS; ++i) {
 +        snprintf(s_btn_k_key[i], sizeof(s_btn_k_key[i]), "cyc.bind.btn.k.%d", i);
-+        add(s_btn_k_key[i], "Controls", s_btn_k_label[i],
-+            "Press Enter/A to rebind keyboard key (Esc cancels, Delete clears).",
++        add(s_btn_k_key[i], sec_ctrl, s_btn_k_label[i],
++            pt ? "Pressione Enter/A para reconfigurar a tecla (Esc cancela, Delete limpa)."
++               : "Press Enter/A to rebind keyboard key (Esc cancels, Delete clears).",
 +            RECOMP_RUNTIME_UI_ACTION, 0, 0, 0, NULL, 0, NULL);
 +    }
 +    for (int i = 0; i < CYC_INPUT_BUTTONS; ++i) {
 +        snprintf(s_btn_p_key[i], sizeof(s_btn_p_key[i]), "cyc.bind.btn.p.%d", i);
-+        add(s_btn_p_key[i], "Controls", s_btn_p_label[i],
-+            "Press Enter/A to rebind controller button or trigger (Esc cancels).",
++        add(s_btn_p_key[i], sec_ctrl, s_btn_p_label[i],
++            pt ? "Pressione Enter/A para reconfigurar o botão ou gatilho (Esc cancela)."
++               : "Press Enter/A to rebind controller button or trigger (Esc cancels).",
 +            RECOMP_RUNTIME_UI_ACTION, 0, 0, 0, NULL, 0, NULL);
 +    }
-+    add("cyc.bind.reset", "Controls", "Reset Controls to Default",
-+        "Restore default keyboard, controller, and shortcut bindings.",
++    add("cyc.bind.reset", sec_ctrl,
++        pt ? "Restaurar Controles Padrão" : "Reset Controls to Default",
++        pt ? "Restaura teclas, botões do controle e atalhos para o padrão."
++           : "Restore default keyboard, controller, and shortcut bindings.",
 +        RECOMP_RUNTIME_UI_ACTION, 0, 0, 0, NULL, 0, NULL);
-+    add("cyc.ff.toggle", "Shortcuts", "Fast-forward Mode",
-+        "Toggle: press once to turn ON/OFF. Hold: active while holding the key/trigger.",
-+        RECOMP_RUNTIME_UI_CHOICE, 0, 1, 1, s_ff_mode_choices, 2, NULL);
-+    add("cyc.ff.speed", "Shortcuts", "Fast-forward Speed",
-+        "Target speed when fast-forwarding. 2x/3x/4x keep audio pitch and timing smooth.",
-+        RECOMP_RUNTIME_UI_CHOICE, 0, 4, 1, s_ff_speed_choices, 4, s_ff_speed_values);
-+    add("cyc.ff.audio", "Shortcuts", "Fast-forward Audio",
-+        "Keep music and sound effects playing smoothly during fast-forward.",
-+        RECOMP_RUNTIME_UI_BOOL, 0, 1, 1, NULL, 0, NULL);
++    add("cyc.ff.toggle", sec_sc,
++        pt ? "Modo de Avanço Rápido" : "Fast-forward Mode",
++        pt ? "Alternar: aperta uma vez p/ ligar/desligar. Segurar: ativo enquanto pressiona."
++           : "Toggle: press once to turn ON/OFF. Hold: active while holding the key/trigger.",
++        RECOMP_RUNTIME_UI_CHOICE, 0, 1, 1, pt ? s_ff_mode_choices_pt : s_ff_mode_choices_en, 2, NULL);
++    add("cyc.ff.speed", sec_sc,
++        pt ? "Velocidade do Avanço Rápido" : "Fast-forward Speed",
++        pt ? "Velocidade alvo. Em 2x/3x/4x o áudio permanece suave e sem cortes."
++           : "Target speed when fast-forwarding. 2x/3x/4x keep audio pitch and timing smooth.",
++        RECOMP_RUNTIME_UI_CHOICE, 0, 4, 1, pt ? s_ff_speed_choices_pt : s_ff_speed_choices_en, 4, s_ff_speed_values);
++    add("cyc.ff.audio", sec_sc,
++        pt ? "Som no Avanço Rápido" : "Fast-forward Audio",
++        pt ? "Acelerado: som clássico rápido. Tom Normal: WSOLA mantém o tom da música."
++           : "Classic Speedup: smooth fast audio. Keep Pitch: WSOLA preserves musical pitch.",
++        RECOMP_RUNTIME_UI_CHOICE, 0, 2, 1, pt ? s_ff_audio_choices_pt : s_ff_audio_choices_en, 3, NULL);
      for (int i = 0; i < CYC_SC_COUNT; ++i) {
          if (i == CYC_SC_DISK && !host->fds) continue;
 -        snprintf(s_shortcut_key[i], sizeof(s_shortcut_key[i]), "cyc.shortcut.%d", i);
 -        add(s_shortcut_key[i], "Controls", s_shortcut_label[i], "Change bindings in the launcher's Controls page.",
 +        snprintf(s_sc_k_key[i], sizeof(s_sc_k_key[i]), "cyc.bind.sc.k.%d", i);
-+        add(s_sc_k_key[i], "Shortcuts", s_sc_k_label[i],
-+            "Press Enter/A to rebind shortcut key (Esc cancels, Delete clears).",
++        add(s_sc_k_key[i], sec_sc, s_sc_k_label[i],
++            pt ? "Pressione Enter/A para reconfigurar a tecla do atalho (Esc cancela, Delete limpa)."
++               : "Press Enter/A to rebind shortcut key (Esc cancels, Delete clears).",
 +            RECOMP_RUNTIME_UI_ACTION, 0, 0, 0, NULL, 0, NULL);
 +        snprintf(s_sc_p_key[i], sizeof(s_sc_p_key[i]), "cyc.bind.sc.p.%d", i);
-+        add(s_sc_p_key[i], "Shortcuts", s_sc_p_label[i],
-+            "Press Enter/A to rebind shortcut button/trigger (Esc cancels).",
++        add(s_sc_p_key[i], sec_sc, s_sc_p_label[i],
++            pt ? "Pressione Enter/A para reconfigurar o botão/gatilho (Esc cancela)."
++               : "Press Enter/A to rebind shortcut button/trigger (Esc cancels).",
              RECOMP_RUNTIME_UI_ACTION, 0, 0, 0, NULL, 0, NULL);
      }
      if (x && x->menu_items)
-@@ -644,9 +782,81 @@ void cyc_ui_nav(int input, bool repeat)
+@@ -573,10 +891,18 @@ RecompRuntimeUi *cyc_ui_menu_create(const CycUiHost *host)
+         add("cyc.zapper.crosshair", "Zapper", "Crosshair", "Show the aiming marker.",
+             RECOMP_RUNTIME_UI_BOOL, 0, 1, 1, NULL, 0, NULL);
+     }
+-    add("cyc.quit", "System", "Quit", "Close the game (the disk save is written first).", RECOMP_RUNTIME_UI_ACTION,
+-        0, 0, 0, NULL, 0, NULL);
+-    add("cyc.states", "System", "Save states", "Browse twelve save slots with thumbnails (F7).", RECOMP_RUNTIME_UI_ACTION, 0, 0, 0, NULL, 0, NULL);
+-    add("cyc.rewind", "System", "Rewind", "Choose an earlier moment and resume there (F8).", RECOMP_RUNTIME_UI_ACTION, 0, 0, 0, NULL, 0, NULL);
++    add("cyc.quit", "System",
++        pt ? "Sair do jogo" : "Quit",
++        pt ? "Fecha o jogo (salva a SRAM antes)." : "Close the game (the disk save is written first).",
++        RECOMP_RUNTIME_UI_ACTION, 0, 0, 0, NULL, 0, NULL);
++    add("cyc.states", "System",
++        pt ? "Estados salvos (Save States)" : "Save states",
++        pt ? "Navega entre 12 slots de save com miniaturas (F7)." : "Browse twelve save slots with thumbnails (F7).",
++        RECOMP_RUNTIME_UI_ACTION, 0, 0, 0, NULL, 0, NULL);
++    add("cyc.rewind", "System",
++        pt ? "Voltar no tempo (Rewind)" : "Rewind",
++        pt ? "Escolha um momento anterior para retomar (F8)." : "Choose an earlier moment and resume there (F8).",
++        RECOMP_RUNTIME_UI_ACTION, 0, 0, 0, NULL, 0, NULL);
+     refresh();
+ 
+     RecompRuntimeUiStandardConfig std;
+@@ -644,9 +970,133 @@ void cyc_ui_nav(int input, bool repeat)
      const CycHostExtras *x = s_host.extras;
      if (x && x->ui_is_open && x->ui_is_open(x->ctx)) return;
      if (cyc_state_ui_is_open()) return;
@@ -520,14 +1001,14 @@ index e5889e2..d90290d 100644
 +        if (sc == SDL_SCANCODE_ESCAPE) {
 +            s_capture.active = false;
 +            refresh();
-+            recomp_runtime_ui_set_status(s_ui, "Binding canceled");
++            recomp_runtime_ui_set_status(s_ui, s_ptbr ? "Configuração cancelada" : "Binding canceled");
 +            return true;
 +        }
 +        if (!s_capture.is_pad) {
 +            char name[64];
 +            if (sc == SDL_SCANCODE_DELETE || sc == SDL_SCANCODE_BACKSPACE) {
 +                target->key = 0;
-+                snprintf(name, sizeof(name), "Unbound");
++                snprintf(name, sizeof(name), "%s", s_ptbr ? "Nenhum" : "Unbound");
 +            } else {
 +                target->key = (int)sc;
 +                cyc_key_text(target->key, name, sizeof(name));
@@ -535,30 +1016,44 @@ index e5889e2..d90290d 100644
 +            s_capture.active = false;
 +            refresh();
 +            if (s_host.save) s_host.save();
-+            char msg[128];
-+            snprintf(msg, sizeof(msg), "%s (Key) -> %s",
-+                     s_capture.is_shortcut ? cyc_shortcut_label(s_capture.index) : cyc_button_label(s_capture.index),
-+                     name);
-+            recomp_runtime_ui_set_status(s_ui, msg);
++            finish_bind_status(false, s_capture.is_shortcut, s_capture.index, target->key, name);
 +            return true;
 +        }
 +        return true;
 +    }
 +    if (ev->type == SDL_CONTROLLERBUTTONDOWN && s_capture.is_pad) {
-+        target->pad = CYC_PAD_BUTTON(ev->cbutton.button);
-+        char name[64];
-+        cyc_pad_text(target->pad, name, sizeof(name));
-+        s_capture.active = false;
-+        refresh();
-+        if (s_host.save) s_host.save();
-+        char msg[128];
-+        snprintf(msg, sizeof(msg), "%s (Pad) -> %s",
-+                 s_capture.is_shortcut ? cyc_shortcut_label(s_capture.index) : cyc_button_label(s_capture.index),
-+                 name);
-+        recomp_runtime_ui_set_status(s_ui, msg);
++        int btn = ev->cbutton.button;
++        if (btn >= 0 && btn < 32) {
++            s_capture.combo_mask |= (1u << btn);
++            s_capture.held_mask  |= (1u << btn);
++            refresh();
++            recomp_runtime_ui_set_status(s_ui,
++                s_ptbr ? "Segure outro botão para combo ou solte para salvar"
++                       : "Hold another button for a combo, or release to save");
++        }
 +        return true;
 +    }
-+    if (ev->type == SDL_CONTROLLERAXISMOTION && s_capture.is_pad) {
++    if (ev->type == SDL_CONTROLLERBUTTONUP && s_capture.is_pad) {
++        if (!s_capture.held_mask) return true;
++        int btn = ev->cbutton.button;
++        if (btn >= 0 && btn < 32) s_capture.held_mask &= ~(1u << btn);
++        if (s_capture.held_mask == 0 && s_capture.combo_mask != 0) {
++            int count = 0, last = -1;
++            for (int b = 0; b < 32; ++b) {
++                if (s_capture.combo_mask & (1u << b)) { count++; last = b; }
++            }
++            target->pad = (count == 1) ? CYC_PAD_BUTTON(last) : CYC_PAD_COMBO(s_capture.combo_mask);
++            char name[64];
++            cyc_pad_text(target->pad, name, sizeof(name));
++            s_capture.active = false;
++            s_capture.combo_mask = 0;
++            refresh();
++            if (s_host.save) s_host.save();
++            finish_bind_status(true, s_capture.is_shortcut, s_capture.index, target->pad, name);
++        }
++        return true;
++    }
++    if (ev->type == SDL_CONTROLLERAXISMOTION && s_capture.is_pad && s_capture.combo_mask == 0) {
 +        if (ev->caxis.value > 24000 || ev->caxis.value < -24000) {
 +            target->pad = CYC_PAD_AXIS(ev->caxis.axis, ev->caxis.value > 0);
 +            char name[64];
@@ -566,15 +1061,53 @@ index e5889e2..d90290d 100644
 +            s_capture.active = false;
 +            refresh();
 +            if (s_host.save) s_host.save();
-+            char msg[128];
-+            snprintf(msg, sizeof(msg), "%s (Pad) -> %s",
-+                     s_capture.is_shortcut ? cyc_shortcut_label(s_capture.index) : cyc_button_label(s_capture.index),
-+                     name);
-+            recomp_runtime_ui_set_status(s_ui, msg);
++            finish_bind_status(true, s_capture.is_shortcut, s_capture.index, target->pad, name);
 +            return true;
 +        }
 +    }
 +    return false;
++}
++
++void cyc_ui_menu_mark_rebuild(void)
++{
++    if (s_ui) s_rebuild_pending = true;
++}
++
++void cyc_ui_set_ptbr(bool ptbr)
++{
++    if (s_ptbr != ptbr) {
++        s_ptbr = ptbr;
++        if (s_ui) s_rebuild_pending = true;
++    }
++}
++
++bool cyc_ui_is_ptbr(void) { return s_ptbr; }
++
++void cyc_ui_menu_maybe_rebuild(void)
++{
++    if (!s_rebuild_pending || !s_ui) return;
++    s_rebuild_pending = false;
++    bool was_open = recomp_runtime_ui_is_open(s_ui) != 0;
++    recomp_runtime_ui_destroy(s_ui);
++    cyc_ui_menu_create(&s_host);
++    if (was_open && s_ui) recomp_runtime_ui_open(s_ui);
++}
++
++void cyc_ui_toast_push(const char *title, const char *body)
++{
++    if (!title || !title[0]) return;
++    snprintf(s_pending_toast_title, sizeof(s_pending_toast_title), "%s", title);
++    snprintf(s_pending_toast_body, sizeof(s_pending_toast_body), "%s", body ? body : "");
++    s_pending_toast = true;
++}
++
++bool cyc_ui_toast_take(char *title_out, size_t title_cap, char *body_out, size_t body_cap)
++{
++    if (!s_pending_toast) return false;
++    s_pending_toast = false;
++    if (title_out && title_cap) snprintf(title_out, title_cap, "%s", s_pending_toast_title);
++    if (body_out && body_cap) snprintf(body_out, body_cap, "%s", s_pending_toast_body);
++    return true;
 +}
 +
  void cyc_ui_set_toast(const char *title, const char *body)
