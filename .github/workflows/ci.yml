@@ -1,0 +1,102 @@
+name: CI
+
+on:
+  push:
+    branches: [master, main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  validate-ubuntu:
+    name: Validate patches, manifests, and unit tests (Ubuntu)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository with submodules
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Apply local nesrecomp patches cleanly
+        run: |
+          for p in patches/nesrecomp-msvc-cli.patch patches/nesrecomp-ff-controls.patch; do
+            echo "Checking $p"
+            git -C nesrecomp apply --check "$GITHUB_WORKSPACE/$p"
+            git -C nesrecomp apply "$GITHUB_WORKSPACE/$p"
+          done
+          git -C nesrecomp diff --stat
+
+      - name: Validate recomplauncher.json and game.toml
+        run: |
+          python3 - <<'PY'
+          import json, pathlib, tomllib
+          m = json.loads(pathlib.Path("recomplauncher.json").read_text(encoding="utf-8"))
+          assert m.get("format") == 1
+          assert m.get("repo") and m.get("start") and m.get("inputs")
+          new_keys = set(m["config"][0]["new"].keys())
+          for s in m.get("settings", []):
+              for ch in s.get("choices", []):
+                  assert isinstance(ch.get("set"), dict) and ch["set"], f"empty choice in {s['id']}"
+          g = tomllib.loads(pathlib.Path("game.toml").read_text(encoding="utf-8"))
+          assert g.get("game", {}).get("name")
+          print(f"Manifest OK: {len(m['settings'])} settings, {len(new_keys)} default keys; game.toml OK")
+          PY
+
+      - name: Syntax-check shell scripts
+        run: |
+          bash -n setup.sh
+          bash -n build_linux.sh
+
+      - name: Install SDL2 dev headers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libsdl2-dev pkg-config
+
+      - name: Compile and run cycle input/settings unit test
+        run: |
+          gcc -std=c11 -O2 -Wall -Wextra \
+            -DSDL_MAIN_HANDLED -DNESRECOMP_CYCLE_HDPACK=1 \
+            -I nesrecomp/runner/cyc \
+            -I nesrecomp/common \
+            -I nesrecomp/external/shared-cores/recomp-input-core/include \
+            nesrecomp/runner/cyc/input_test.c \
+            nesrecomp/runner/cyc/cyc_input.c \
+            nesrecomp/runner/cyc/cyc_settings.c \
+            nesrecomp/external/shared-cores/recomp-input-core/src/recomp_input.c \
+            $(pkg-config --cflags --libs sdl2) \
+            -o /tmp/cyc_input_test
+          /tmp/cyc_input_test /tmp
+
+  validate-windows:
+    name: Validate patches and packager script (Windows)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository with submodules
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Apply local nesrecomp patches cleanly
+        shell: pwsh
+        run: |
+          foreach ($p in @('patches/nesrecomp-msvc-cli.patch', 'patches/nesrecomp-ff-controls.patch')) {
+            Write-Host "Checking $p"
+            git -C nesrecomp apply --check "$env:GITHUB_WORKSPACE/$p"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            git -C nesrecomp apply "$env:GITHUB_WORKSPACE/$p"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          git -C nesrecomp diff --stat
+
+      - name: Parse-check package_windows.ps1
+        shell: pwsh
+        run: |
+          $tokens = $null
+          $errors = $null
+          [void][System.Management.Automation.Language.Parser]::ParseFile(
+            (Resolve-Path 'package_windows.ps1'), [ref]$tokens, [ref]$errors
+          )
+          if ($errors.Count -gt 0) {
+            $errors | ForEach-Object { Write-Error $_.ToString() }
+            exit 1
+          }
+          Write-Host "package_windows.ps1 syntax OK"
